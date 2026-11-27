@@ -9,6 +9,9 @@
 #   clinvar local region query on the ClinVar GRCh38 VCF; contigs renamed 17 -> chr17
 #   phastcons470, phylop_cactus241
 #           remote UCSC bigWigs, expanded from bedGraph to one row per 1-based position
+#   sequence
+#           remote UCSC hg38.2bit, window ±100 bp, one row per 1-based position,
+#           soft-masking kept (lower case = repeat)
 #
 # Regions are the MANE windows from loci.tsv. They are 1-based and inclusive, which is
 # also what a tabix region string "chr:start-end" means, so no conversion is needed.
@@ -27,10 +30,12 @@ CLINVAR=data/raw/clinvar.vcf.gz
 UCSC_BASE=https://hgdownload.soe.ucsc.edu/goldenpath/hg38
 PHASTCONS_URL=$UCSC_BASE/phastCons470way/hg38.phastCons470way.bw
 PHYLOP_URL=$UCSC_BASE/cactus241way/cactus241way.phyloP.bw
+TWOBIT_URL=https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.2bit
+SEQ_PAD=100   # bp beyond the window, so trinucleotide context and GC over 200 bp are defined at its edges
 UDC=data/cache/udc   # UCSC tools cache remote blocks here (default would be /tmp/udcCache)
 
 # --- Preconditions --------------------------------------------------------------
-for tool in tabix bcftools curl bigWigToBedGraph; do
+for tool in tabix bcftools curl bigWigToBedGraph twoBitToFa; do
   command -v "$tool" >/dev/null || { echo "missing $tool: run inside the avi env" >&2; exit 1; }
 done
 [[ -s $AVI && -s $AVI.tbi ]] || { echo "missing $AVI or its .tbi (see data/PROVENANCE.md)" >&2; exit 1; }
@@ -46,6 +51,14 @@ n_fail=0   # failed checks, reported at the end
 # awk rather than `grep -vc`: grep exits 1 when the count is 0, which set -e would treat as a crash.
 count_rows() {
   zcat "$1" | awk '!/^#/ {n++} END {print n + 0}'
+}
+
+# check_positions FILE START END: for a per-base slice, print "rows out_of_sequence".
+# out_of_sequence counts rows whose POS (column 2) isn't START, START+1, ..., END; expected 0.
+check_positions() {
+  zcat "$1" | awk -F'\t' -v start="$2" -v end="$3" '!/^#/ {
+      n++; expect = (n == 1) ? start : prev + 1; if ($2 != expect) bad++; prev = $2
+    } END {if (prev != end) bad++; print n + 0, bad + 0}'
 }
 
 # --- AVI ------------------------------------------------------------------------
@@ -179,16 +192,51 @@ extract_bigwig() {
       | gzip -c > "$dest.part"
     mv "$dest.part" "$dest"
   fi
-  # rows, positions out of sequence (expected 0: ws, ws+1, ..., we), NA count
   local n n_bad n_na
-  read -r n n_bad n_na < <(zcat "$dest" | awk -F'\t' -v ws="$ws" -v we="$we" '!/^#/ {
-      n++; expect = (n == 1) ? ws : prev + 1; if ($2 != expect) bad++
-      prev = $2; if ($3 == "NA") na++
-    } END {if (prev != we) bad++; print n + 0, bad + 0, na + 0}')
+  read -r n n_bad < <(check_positions "$dest" "$ws" "$we")
+  n_na=$(zcat "$dest" | awk -F'\t' '$3 == "NA" {na++} END {print na + 0}')
   if (( n == we - ws + 1 && n_bad == 0 )); then
     echo "  $source: $n positions ($ws..$we), $n_na NA OK"
   else
     echo "  $source: $n positions, expected $((we - ws + 1)); $n_bad out of sequence  FAILED" >&2
+    n_fail=$((n_fail + 1))
+  fi
+}
+
+# --- Reference sequence (hg38.2bit) --------------------------------------------
+# twoBitToFa writes FASTA whose header gives the range with a 0-based start
+# (">chr11:5220363-5232171" for 1-based 5220364..5232171). The awk skips that header
+# and numbers the bases itself, so the misleading coordinates never reach the slice.
+EXPAND_FASTA='
+BEGIN {OFS = "\t"; print "#CHROM", "POS", "base"; pos = start}
+/^>/ {next}
+{for (i = 1; i <= length($0); i++) print chrom, pos++, substr($0, i, 1)}
+'
+
+# extract_sequence GENE CHROM WIN_START WIN_END
+extract_sequence() {
+  local gene=$1 chrom=$2
+  local ps=$(( $3 - SEQ_PAD )) pe=$(( $4 + SEQ_PAD ))   # padded range, 1-based inclusive
+  (( ps >= 1 )) || ps=1
+  local dest=$OUT/sequence/$gene.tsv.gz
+  if [[ -s $dest ]]; then
+    echo "  sequence: skip extraction (present)"
+  else
+    # Same conversion as the bigWigs: 1-based [ps, pe] = 0-based half-open [ps - 1, pe)
+    twoBitToFa -udcDir="$UDC" -seq="$chrom" -start=$((ps - 1)) -end="$pe" "$TWOBIT_URL" /dev/stdout \
+      | awk -v chrom="$chrom" -v start="$ps" "$EXPAND_FASTA" \
+      | gzip -c > "$dest.part"
+    mv "$dest.part" "$dest"
+  fi
+  local n n_bad n_lower n_n
+  read -r n n_bad < <(check_positions "$dest" "$ps" "$pe")
+  read -r n_lower n_n < <(zcat "$dest" | awk -F'\t' '!/^#/ {
+      if ($3 ~ /[acgtn]/) lo++; if ($3 ~ /[Nn]/) nn++
+    } END {print lo + 0, nn + 0}')
+  if (( n == pe - ps + 1 && n_bad == 0 )); then
+    echo "  sequence: $n positions ($ps..$pe), $n_lower soft-masked, $n_n N OK"
+  else
+    echo "  sequence: $n positions, expected $((pe - ps + 1)); $n_bad out of sequence  FAILED" >&2
     n_fail=$((n_fail + 1))
   fi
 }
@@ -207,12 +255,14 @@ log_remote_provenance() {
     "| \`gnomad.joint.v4.1.sites.<chrom>.vcf.bgz\` (remote region queries; \`.tbi\` saved in \`data/raw/gnomad_tbi/\`) | $GNOMAD_BASE/gnomad.joint.v4.1.sites.<chrom>.vcf.bgz | gnomAD v4.1 joint (exomes + genomes) | 2024-05-01 | $today (queried) | none (version-pinned path) | CC0 1.0 (https://gnomad.broadinstitute.org/terms). Only FILTER, AC/AN/AF_joint, fafmax_faf95_max_joint extracted; the SpliceAI/Pangolin INFO fields are CC BY-NC and not used |"
   log_provenance_once 'hg38.phastCons470way.bw' \
     "| \`hg38.phastCons470way.bw\` (remote region queries) | $PHASTCONS_URL | UCSC hg38 phastCons 470-way | 2023-09-30 | $today (queried) | published MD5 \`b3b0faf07848d905540a2ab161a95cd2\` (whole file, md5sum.txt; not checked, region queries only) | UCSC: \"freely available for any use\" (https://genome.ucsc.edu/conditions.html); per-track restrictions are listed on track pages, which were not script-readable |"
+  log_provenance_once 'hg38.2bit' \
+    "| \`hg38.2bit\` (remote region queries) | $TWOBIT_URL | UCSC hg38 (GRCh38) reference, soft-masked | 2015-04-30 | $today (queried) | published MD5 \`dcc3ea27079aa6dc3f9deccd7275e0f8\` (whole file, md5sum.txt; not checked, region queries only) | UCSC: \"freely available for any use\" (https://genome.ucsc.edu/conditions.html) |"
   log_provenance_once 'cactus241way.phyloP.bw' \
     "| \`cactus241way.phyloP.bw\` (remote region queries) | $PHYLOP_URL | Zoonomia Cactus 241-way phyloP, via UCSC hg38 | 2021-05-10 | $today (queried) | published MD5 \`fffa7057e9afa1e177090108775d6418\` (listed as hg38.cactus241way.phyloP.bw in md5sum.txt; not checked, region queries only) | UCSC: \"freely available for any use\" (https://genome.ucsc.edu/conditions.html); per-track restrictions are listed on track pages, which were not script-readable |"
 }
 
 # --- Main loop over the loci ----------------------------------------------------
-mkdir -p "$OUT"/{avi,gnomad,clinvar,phastcons470,phylop_cactus241} "$GNOMAD_TBI" "$UDC"
+mkdir -p "$OUT"/{avi,gnomad,clinvar,phastcons470,phylop_cactus241,sequence} "$GNOMAD_TBI" "$UDC"
 
 # Process substitution `< <(...)`, not `tail ... | while`: a piped loop runs in a
 # subshell, so changes to n_fail inside it would be lost when it ends.
@@ -225,6 +275,7 @@ while IFS=$'\t' read -r gene _gene_id _tx chrom _strand _tx_start _tx_end \
   extract_clinvar "$gene" "$chrom" "$win_start" "$win_end"
   extract_bigwig phastcons470 "$PHASTCONS_URL" "$gene" "$chrom" "$win_start" "$win_end"
   extract_bigwig phylop_cactus241 "$PHYLOP_URL" "$gene" "$chrom" "$win_start" "$win_end"
+  extract_sequence "$gene" "$chrom" "$win_start" "$win_end"
 done < <(tail -n +2 "$LOCI")
 log_remote_provenance
 
