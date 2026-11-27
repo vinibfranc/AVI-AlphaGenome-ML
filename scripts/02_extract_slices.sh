@@ -4,7 +4,8 @@
 # Slices are raw: no filtering, renaming or feature logic (that is 03_build_features.py).
 #
 # Sources:
-#   avi   local tabix query on the AVI SNV score file (Permissive Use tier)
+#   avi     local tabix query on the AVI SNV score file (Permissive Use tier)
+#   gnomad  remote region query on the gnomAD v4.1 joint sites VCF (CC0)
 #
 # Regions are the MANE windows from loci.tsv. They are 1-based and inclusive, which is
 # also what a tabix region string "chr:start-end" means, so no conversion is needed.
@@ -15,10 +16,13 @@ set -euo pipefail
 
 LOCI=config/loci.tsv
 OUT=data/interim
+PROV=data/PROVENANCE.md
 AVI=data/raw/alphagenome_variant_impact_score_snvs.tsv.gz
+GNOMAD_BASE=https://storage.googleapis.com/gcp-public-data--gnomad/release/4.1/vcf/joint
+GNOMAD_TBI=data/raw/gnomad_tbi
 
 # --- Preconditions --------------------------------------------------------------
-for tool in tabix; do
+for tool in tabix bcftools curl; do
   command -v "$tool" >/dev/null || { echo "missing $tool: run inside the avi env" >&2; exit 1; }
 done
 [[ -s $AVI && -s $AVI.tbi ]] || { echo "missing $AVI or its .tbi (see data/PROVENANCE.md)" >&2; exit 1; }
@@ -27,7 +31,7 @@ done
 expected_header=$'gene\tgene_id\tmane_transcript\tchrom\tstrand\ttx_start\ttx_end\twin_start\twin_end\tn_plp\tn_blb\tsource'
 [[ $(head -n 1 "$LOCI") == "$expected_header" ]] || { echo "unexpected header in $LOCI" >&2; exit 1; }
 
-n_mismatch=0
+n_fail=0   # failed checks, reported at the end
 
 # count_rows FILE: data rows in a gzipped slice (lines not starting with #).
 # awk rather than `grep -vc`: grep exits 1 when the count is 0, which set -e would treat as a crash.
@@ -54,24 +58,74 @@ extract_avi() {
     echo "  avi: $n rows (= window x 3) OK"
   else
     echo "  avi: $n rows, expected $3  MISMATCH" >&2
-    n_mismatch=$((n_mismatch + 1))
+    n_fail=$((n_fail + 1))
   fi
 }
 
+# --- gnomAD v4.1 joint ----------------------------------------------------------
+# Raw slice: every record overlapping the window, all variant types, all FILTER values.
+# Only these INFO fields are extracted. The same VCF also carries SpliceAI and Pangolin
+# scores, which are CC BY-NC (gnomAD terms) and deep-learning predictions: never add them.
+GNOMAD_FORMAT='%CHROM\t%POS\t%REF\t%ALT\t%FILTER\t%INFO/AC_joint\t%INFO/AN_joint\t%INFO/AF_joint\t%INFO/fafmax_faf95_max_joint\n'
+GNOMAD_HEADER=$'#CHROM\tPOS\tREF\tALT\tFILTER\tAC_joint\tAN_joint\tAF_joint\tfafmax_faf95_max_joint'
+
+# extract_gnomad GENE CHROM REGION
+extract_gnomad() {
+  local dest=$OUT/gnomad/$1.tsv.gz
+  local vcf=$GNOMAD_BASE/gnomad.joint.v4.1.sites.$2.vcf.bgz
+  local tbi=$GNOMAD_TBI/gnomad.joint.v4.1.sites.$2.vcf.bgz.tbi
+  if [[ -s $dest ]]; then
+    echo "  gnomad: skip extraction (present)"
+  else
+    # Fetch the chromosome's index once into data/raw. Otherwise htslib downloads it
+    # into the current directory on every query.
+    if [[ ! -s $tbi ]]; then
+      curl -fsSL -R --retry 3 -o "$tbi.part" "$vcf.tbi"
+      mv "$tbi.part" "$tbi"
+    fi
+    # "URL##idx##PATH" is htslib syntax for "data at URL, index at local PATH".
+    # The { ...; } group writes our header line, then the records, into one stream.
+    { echo "$GNOMAD_HEADER"
+      bcftools query -r "$3" -f "$GNOMAD_FORMAT" "$vcf##idx##$tbi"
+    } | gzip -c > "$dest.part"
+    mv "$dest.part" "$dest"
+  fi
+  # One pass: records, SNV records, and records with >1 ALT (expected 0: joint VCFs are split)
+  local n n_snv n_multi
+  read -r n n_snv n_multi < <(zcat "$dest" | awk -F'\t' '!/^#/ {
+      n++; if (length($3) == 1 && length($4) == 1) s++; if ($4 ~ /,/) m++
+    } END {print n + 0, s + 0, m + 0}')
+  if (( n > 0 && n_multi == 0 )); then
+    echo "  gnomad: $n records ($n_snv SNVs), none multi-allelic OK"
+  else
+    echo "  gnomad: $n records, $n_multi multi-allelic  FAILED" >&2
+    n_fail=$((n_fail + 1))
+  fi
+}
+
+# One PROVENANCE row for all gnomAD queries, added on the first run only.
+log_gnomad_provenance() {
+  if grep -q 'gnomad.joint.v4.1' "$PROV"; then return; fi
+  printf '| `gnomad.joint.v4.1.sites.<chrom>.vcf.bgz` (remote region queries; `.tbi` saved in `data/raw/gnomad_tbi/`) | %s/gnomad.joint.v4.1.sites.<chrom>.vcf.bgz | gnomAD v4.1 joint (exomes + genomes) | 2024-05-01 | %s (queried) | none (version-pinned path) | CC0 1.0 (https://gnomad.broadinstitute.org/terms). Only FILTER, AC/AN/AF_joint, fafmax_faf95_max_joint extracted; the SpliceAI/Pangolin INFO fields are CC BY-NC and not used |\n' \
+    "$GNOMAD_BASE" "$(date -u +%Y-%m-%d)" >> "$PROV"
+}
+
 # --- Main loop over the loci ----------------------------------------------------
-mkdir -p "$OUT/avi"
+mkdir -p "$OUT/avi" "$OUT/gnomad" "$GNOMAD_TBI"
 
 # Process substitution `< <(...)`, not `tail ... | while`: a piped loop runs in a
-# subshell, so changes to n_mismatch inside it would be lost when it ends.
+# subshell, so changes to n_fail inside it would be lost when it ends.
 while IFS=$'\t' read -r gene _gene_id _tx chrom _strand _tx_start _tx_end \
                         win_start win_end _n_plp _n_blb _source; do
   region="$chrom:$win_start-$win_end"
   echo "$gene $region"
   extract_avi "$gene" "$region" $(( (win_end - win_start + 1) * 3 ))
+  extract_gnomad "$gene" "$chrom" "$region"
 done < <(tail -n +2 "$LOCI")
+log_gnomad_provenance
 
-if (( n_mismatch > 0 )); then
-  echo "$n_mismatch row-count check(s) failed" >&2
+if (( n_fail > 0 )); then
+  echo "$n_fail check(s) failed" >&2
   exit 1
 fi
 echo "all checks passed"
