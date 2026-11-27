@@ -26,6 +26,10 @@ CLINVAR = Path("data/raw/clinvar.vcf.gz")
 FLANK = 5_000  # bp added on each side of the MANE transcript
 PAPER_LOCI = ["BRCA1", "HBB", "DNM1", "PLA2G7"]
 MIN_STARS = 1  # ClinVar review-status threshold used for the selection counts
+MIN_PLP = 20  # eligibility: at least this many P/LP SNVs in the window ...
+MIN_BLB = 20  # ... and at least this many B/LB SNVs
+MAX_SPAN = 100_000  # eligibility: MANE transcript length (bp), keeps AVI row count manageable
+EXCLUDED_CHROMS = {"chrY", "chrM"}
 
 # ClinVar review status (CLNREVSTAT) -> gold stars.
 # Source: https://www.ncbi.nlm.nih.gov/clinvar/docs/review_status/
@@ -174,6 +178,45 @@ def count_labels_per_window(mane: pd.DataFrame, clinvar: pd.DataFrame,
 
 
 # ---------------------------------------------------------------------------
+# Section 3: eligibility rule (CLAUDE.md section 5)
+# ---------------------------------------------------------------------------
+def overlaps(chrom, start, end, other_chrom, other_start, other_end):
+    """Do 1-based inclusive intervals overlap? Works elementwise on pandas Series.
+
+    [a1, b1] and [a2, b2] overlap  <=>  a1 <= b2 and a2 <= b1 (same chromosome).
+    """
+    return (chrom == other_chrom) & (start <= other_end) & (other_start <= end)
+
+
+def apply_eligibility(mane: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy of `mane` with one boolean column per rule plus `eligible`.
+
+    Paper loci are flagged `is_paper` and are never `eligible`; they are added
+    separately in section 4. Overlap between candidates is also handled there.
+    """
+    paper = mane.loc[mane["gene"].isin(PAPER_LOCI)]
+    assert len(paper) == len(PAPER_LOCI), f"paper locus missing from MANE: {PAPER_LOCI}"
+
+    # OR together the overlap test against each of the 4 paper windows
+    near_paper = pd.Series(False, index=mane.index)
+    for p in paper.itertuples():
+        near_paper |= overlaps(mane["chrom"], mane["win_start"], mane["win_end"],
+                               p.chrom, p.win_start, p.win_end)
+
+    # .assign returns a NEW DataFrame, so the caller's `mane` is not modified
+    df = mane.assign(
+        is_paper=mane["gene"].isin(PAPER_LOCI),
+        ok_labels=(mane["n_plp"] >= MIN_PLP) & (mane["n_blb"] >= MIN_BLB),
+        ok_span=(mane["tx_end"] - mane["tx_start"] + 1) <= MAX_SPAN,
+        ok_chrom=~mane["chrom"].isin(EXCLUDED_CHROMS),
+        ok_no_paper_overlap=~near_paper,
+    )
+    df["eligible"] = (~df["is_paper"] & df["ok_labels"] & df["ok_span"]
+                      & df["ok_chrom"] & df["ok_no_paper_overlap"])
+    return df
+
+
+# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     mane = load_mane_transcripts(GTF)
 
@@ -206,7 +249,32 @@ if __name__ == "__main__":
           "BRCA1 1032/3502, HBB 192/792, DNM1 64/566, PLA2G7 3/27):")
     print(mane.loc[mane["gene"].isin(PAPER_LOCI), ["gene", "n_plp", "n_blb"]].to_string(index=False))
 
-    print("\nPreview for section 3 (label thresholds only, nothing else applied):")
-    for t in (10, 20, 30, 50):
-        n = ((mane["n_plp"] >= t) & (mane["n_blb"] >= t)).sum()
-        print(f"  genes with >= {t} P/LP and >= {t} B/LB: {n:,}")
+    # --- Section 3 ---
+    mane = apply_eligibility(mane)
+    rules = ["ok_labels", "ok_span", "ok_chrom", "ok_no_paper_overlap"]
+    cand = mane.loc[~mane["is_paper"]]
+    print(f"\nEligibility over {len(cand):,} non-paper genes")
+    print(f"  {'rule':22s} {'fails alone':>12s} {'remaining (in order)':>22s}")
+    remaining = pd.Series(True, index=cand.index)
+    for rule in rules:
+        remaining &= cand[rule]
+        print(f"  {rule:22s} {(~cand[rule]).sum():>12,} {remaining.sum():>22,}")
+    pool = mane.loc[mane["eligible"]]
+    assert len(pool) == remaining.sum()
+    print(f"  eligible pool: {len(pool):,}")
+
+    print("\nGenes excluded only because their window overlaps a paper locus:")
+    only_overlap = cand.loc[~cand["ok_no_paper_overlap"]
+                            & cand[["ok_labels", "ok_span", "ok_chrom"]].all(axis=1)]
+    print("  " + (", ".join(only_overlap["gene"]) or "(none)"))
+    print("All genes whose window overlaps a paper locus:",
+          ", ".join(cand.loc[~cand["ok_no_paper_overlap"], "gene"]))
+
+    print("\nPaper loci against the rules (they are force-included regardless):")
+    print(mane.loc[mane["is_paper"], ["gene", "n_plp", "n_blb"] + rules[:3]].to_string(index=False))
+
+    win_len = pool["win_end"] - pool["win_start"] + 1
+    print(f"\nEligible pool: window length median {win_len.median():,.0f} bp, "
+          f"mean {win_len.mean():,.0f} bp -> 12 genes ~ {12 * win_len.mean() * 3:,.0f} AVI rows")
+    print("Eligible pool by chromosome:",
+          pool["chrom"].value_counts().sort_index(key=lambda s: s.str[3:].str.zfill(2)).to_dict())
