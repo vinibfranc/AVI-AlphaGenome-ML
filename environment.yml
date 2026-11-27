@@ -1,0 +1,30 @@
+# Create:  conda env create -f environment.yml
+# Record exact resolved versions afterwards:
+#          conda list -n avi --export > environment.lock.txt
+name: avi
+channels:
+  - conda-forge   # first: bioconda packages are built against conda-forge
+  - bioconda
+dependencies:
+  - python=3.11
+  # data handling
+  - pandas
+  - numpy
+  - pyarrow          # parquet I/O for data/features.parquet
+  # ML (course library). sklearn >= 1.3 includes sklearn.cluster.HDBSCAN
+  - scikit-learn>=1.3
+  - umap-learn       # optional: secondary non-linear visualisation (HW1)
+  # plotting
+  - matplotlib
+  - seaborn
+  # notebooks (ipykernel lets VS Code run notebooks in this env)
+  - jupyterlab
+  - ipykernel
+  # genomics: Python bindings
+  - pysam            # tabix/VCF access from Python
+  - pybigwig         # bigWig access from Python
+  # genomics: command-line tools used by scripts/01_download.sh
+  - htslib           # tabix, bgzip
+  - bcftools         # region queries + named INFO-field extraction from VCFs
+  - ucsc-bigwigtobedgraph   # remote bigWig region -> bedGraph
+  - ucsc-twobittofa         # remote hg38.2bit region -> FASTA

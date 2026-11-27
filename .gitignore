@@ -1,0 +1,4 @@
+# Bulk data is never committed (CLAUDE.md §3); only provenance is tracked.
+data/*
+!data/PROVENANCE.md
+.claude/
