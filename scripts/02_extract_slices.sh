@@ -7,6 +7,8 @@
 #   avi     local tabix query on the AVI SNV score file (Permissive Use tier)
 #   gnomad  remote region query on the gnomAD v4.1 joint sites VCF (CC0)
 #   clinvar local region query on the ClinVar GRCh38 VCF; contigs renamed 17 -> chr17
+#   phastcons470, phylop_cactus241
+#           remote UCSC bigWigs, expanded from bedGraph to one row per 1-based position
 #
 # Regions are the MANE windows from loci.tsv. They are 1-based and inclusive, which is
 # also what a tabix region string "chr:start-end" means, so no conversion is needed.
@@ -22,9 +24,13 @@ AVI=data/raw/alphagenome_variant_impact_score_snvs.tsv.gz
 GNOMAD_BASE=https://storage.googleapis.com/gcp-public-data--gnomad/release/4.1/vcf/joint
 GNOMAD_TBI=data/raw/gnomad_tbi
 CLINVAR=data/raw/clinvar.vcf.gz
+UCSC_BASE=https://hgdownload.soe.ucsc.edu/goldenpath/hg38
+PHASTCONS_URL=$UCSC_BASE/phastCons470way/hg38.phastCons470way.bw
+PHYLOP_URL=$UCSC_BASE/cactus241way/cactus241way.phyloP.bw
+UDC=data/cache/udc   # UCSC tools cache remote blocks here (default would be /tmp/udcCache)
 
 # --- Preconditions --------------------------------------------------------------
-for tool in tabix bcftools curl; do
+for tool in tabix bcftools curl bigWigToBedGraph; do
   command -v "$tool" >/dev/null || { echo "missing $tool: run inside the avi env" >&2; exit 1; }
 done
 [[ -s $AVI && -s $AVI.tbi ]] || { echo "missing $AVI or its .tbi (see data/PROVENANCE.md)" >&2; exit 1; }
@@ -142,15 +148,71 @@ extract_clinvar() {
   fi
 }
 
-# One PROVENANCE row for all gnomAD queries, added on the first run only.
-log_gnomad_provenance() {
-  if grep -q 'gnomad.joint.v4.1' "$PROV"; then return; fi
-  printf '| `gnomad.joint.v4.1.sites.<chrom>.vcf.bgz` (remote region queries; `.tbi` saved in `data/raw/gnomad_tbi/`) | %s/gnomad.joint.v4.1.sites.<chrom>.vcf.bgz | gnomAD v4.1 joint (exomes + genomes) | 2024-05-01 | %s (queried) | none (version-pinned path) | CC0 1.0 (https://gnomad.broadinstitute.org/terms). Only FILTER, AC/AN/AF_joint, fafmax_faf95_max_joint extracted; the SpliceAI/Pangolin INFO fields are CC BY-NC and not used |\n' \
-    "$GNOMAD_BASE" "$(date -u +%Y-%m-%d)" >> "$PROV"
+# --- Conservation bigWigs (phastCons 470-way, phyloP Cactus 241-way) --------------
+# bigWigToBedGraph returns intervals that are 0-based half-open and run-length merged,
+# with missing scores as gaps. The awk below expands them to one row per 1-based
+# position in the window, writing NA for every base with no score.
+EXPAND_BEDGRAPH='
+BEGIN {OFS = "\t"; print "#CHROM", "POS", col; next_pos = ws}
+{
+  # bedGraph [start, end) covers the 1-based positions start+1 .. end; clip to the window
+  first = ($2 + 1 > ws) ? $2 + 1 : ws
+  last  = ($3 < we) ? $3 : we
+  while (next_pos < first) print chrom, next_pos++, "NA"   # gap before this interval
+  for (p = first; p <= last; p++) print chrom, p, $4
+  if (last + 1 > next_pos) next_pos = last + 1
+}
+END {while (next_pos <= we) print chrom, next_pos++, "NA"}   # gap at the end of the window
+'
+
+# extract_bigwig SOURCE URL GENE CHROM WIN_START WIN_END
+# SOURCE is both the output directory and the value column name.
+extract_bigwig() {
+  local source=$1 url=$2 gene=$3 chrom=$4 ws=$5 we=$6
+  local dest=$OUT/$source/$gene.tsv.gz
+  if [[ -s $dest ]]; then
+    echo "  $source: skip extraction (present)"
+  else
+    # 1-based inclusive [ws, we] = 0-based half-open [ws - 1, we): only the start shifts
+    bigWigToBedGraph -udcDir="$UDC" -chrom="$chrom" -start=$((ws - 1)) -end="$we" "$url" /dev/stdout \
+      | awk -v chrom="$chrom" -v ws="$ws" -v we="$we" -v col="$source" "$EXPAND_BEDGRAPH" \
+      | gzip -c > "$dest.part"
+    mv "$dest.part" "$dest"
+  fi
+  # rows, positions out of sequence (expected 0: ws, ws+1, ..., we), NA count
+  local n n_bad n_na
+  read -r n n_bad n_na < <(zcat "$dest" | awk -F'\t' -v ws="$ws" -v we="$we" '!/^#/ {
+      n++; expect = (n == 1) ? ws : prev + 1; if ($2 != expect) bad++
+      prev = $2; if ($3 == "NA") na++
+    } END {if (prev != we) bad++; print n + 0, bad + 0, na + 0}')
+  if (( n == we - ws + 1 && n_bad == 0 )); then
+    echo "  $source: $n positions ($ws..$we), $n_na NA OK"
+  else
+    echo "  $source: $n positions, expected $((we - ws + 1)); $n_bad out of sequence  FAILED" >&2
+    n_fail=$((n_fail + 1))
+  fi
+}
+
+# log_provenance_once KEY ROW: append ROW to PROVENANCE.md unless a line already contains KEY.
+# Keeps reruns from adding duplicate rows.
+log_provenance_once() {
+  if grep -qF "$1" "$PROV"; then return; fi
+  echo "$2" >> "$PROV"
+}
+
+log_remote_provenance() {
+  local today
+  today=$(date -u +%Y-%m-%d)
+  log_provenance_once 'gnomad.joint.v4.1' \
+    "| \`gnomad.joint.v4.1.sites.<chrom>.vcf.bgz\` (remote region queries; \`.tbi\` saved in \`data/raw/gnomad_tbi/\`) | $GNOMAD_BASE/gnomad.joint.v4.1.sites.<chrom>.vcf.bgz | gnomAD v4.1 joint (exomes + genomes) | 2024-05-01 | $today (queried) | none (version-pinned path) | CC0 1.0 (https://gnomad.broadinstitute.org/terms). Only FILTER, AC/AN/AF_joint, fafmax_faf95_max_joint extracted; the SpliceAI/Pangolin INFO fields are CC BY-NC and not used |"
+  log_provenance_once 'hg38.phastCons470way.bw' \
+    "| \`hg38.phastCons470way.bw\` (remote region queries) | $PHASTCONS_URL | UCSC hg38 phastCons 470-way | 2023-09-30 | $today (queried) | published MD5 \`b3b0faf07848d905540a2ab161a95cd2\` (whole file, md5sum.txt; not checked, region queries only) | UCSC: \"freely available for any use\" (https://genome.ucsc.edu/conditions.html); per-track restrictions are listed on track pages, which were not script-readable |"
+  log_provenance_once 'cactus241way.phyloP.bw' \
+    "| \`cactus241way.phyloP.bw\` (remote region queries) | $PHYLOP_URL | Zoonomia Cactus 241-way phyloP, via UCSC hg38 | 2021-05-10 | $today (queried) | published MD5 \`fffa7057e9afa1e177090108775d6418\` (listed as hg38.cactus241way.phyloP.bw in md5sum.txt; not checked, region queries only) | UCSC: \"freely available for any use\" (https://genome.ucsc.edu/conditions.html); per-track restrictions are listed on track pages, which were not script-readable |"
 }
 
 # --- Main loop over the loci ----------------------------------------------------
-mkdir -p "$OUT/avi" "$OUT/gnomad" "$OUT/clinvar" "$GNOMAD_TBI"
+mkdir -p "$OUT"/{avi,gnomad,clinvar,phastcons470,phylop_cactus241} "$GNOMAD_TBI" "$UDC"
 
 # Process substitution `< <(...)`, not `tail ... | while`: a piped loop runs in a
 # subshell, so changes to n_fail inside it would be lost when it ends.
@@ -161,8 +223,10 @@ while IFS=$'\t' read -r gene _gene_id _tx chrom _strand _tx_start _tx_end \
   extract_avi "$gene" "$region" $(( (win_end - win_start + 1) * 3 ))
   extract_gnomad "$gene" "$chrom" "$region"
   extract_clinvar "$gene" "$chrom" "$win_start" "$win_end"
+  extract_bigwig phastcons470 "$PHASTCONS_URL" "$gene" "$chrom" "$win_start" "$win_end"
+  extract_bigwig phylop_cactus241 "$PHYLOP_URL" "$gene" "$chrom" "$win_start" "$win_end"
 done < <(tail -n +2 "$LOCI")
-log_gnomad_provenance
+log_remote_provenance
 
 if (( n_fail > 0 )); then
   echo "$n_fail check(s) failed" >&2
