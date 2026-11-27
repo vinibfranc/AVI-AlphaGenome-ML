@@ -13,8 +13,10 @@ Run from the repo root:  python scripts/01_select_loci.py
 import gzip
 import re
 from collections import Counter
+from itertools import combinations
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pysam
 
@@ -30,6 +32,13 @@ MIN_PLP = 20  # eligibility: at least this many P/LP SNVs in the window ...
 MIN_BLB = 20  # ... and at least this many B/LB SNVs
 MAX_SPAN = 100_000  # eligibility: MANE transcript length (bp), keeps AVI row count manageable
 EXCLUDED_CHROMS = {"chrY", "chrM"}
+N_DRAW = 12  # genes drawn from the eligible pool
+SEED = 2026  # numpy Generator seed for the draw
+LOCI_OUT = Path("config/loci.tsv")
+LOCI_COLUMNS = ["gene", "gene_id", "mane_transcript", "chrom", "strand", "tx_start",
+                "tx_end", "win_start", "win_end", "n_plp", "n_blb", "source"]
+# Chromosome sort order; plain string sorting would give chr1, chr10, chr11, ..., chr2
+CHROM_RANK = {f"chr{i}": i for i in range(1, 23)} | {"chrX": 23, "chrY": 24, "chrM": 25}
 
 # ClinVar review status (CLNREVSTAT) -> gold stars.
 # Source: https://www.ncbi.nlm.nih.gov/clinvar/docs/review_status/
@@ -217,6 +226,60 @@ def apply_eligibility(mane: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
+# Section 4: seeded draw and config/loci.tsv
+# ---------------------------------------------------------------------------
+def draw_loci(pool: pd.DataFrame, n: int, seed: int) -> pd.DataFrame:
+    """Draw n genes at random from `pool`, skipping any whose window overlaps one
+    already drawn. Rows are returned in draw order.
+
+    Shuffle once, then walk down the shuffled list. This is the same as drawing one
+    gene at a time without replacement and redrawing whenever it overlaps.
+    """
+    # Fix the order by a unique key first, so the draw depends only on the seed and on
+    # which genes are in the pool, not on how earlier steps happened to sort the rows.
+    pool = pool.sort_values("gene_id", ignore_index=True)
+    rng = np.random.default_rng(seed)
+    shuffled = pool.iloc[rng.permutation(len(pool))]
+
+    chosen, skipped = [], []
+    for g in shuffled.itertuples():
+        if any(overlaps(g.chrom, g.win_start, g.win_end, c.chrom, c.win_start, c.win_end)
+               for c in chosen):
+            skipped.append(g.gene)
+            continue
+        chosen.append(g)
+        if len(chosen) == n:
+            break
+
+    assert len(chosen) == n, f"pool ran out after {len(chosen)} genes"
+    print(f"[section 4] skipped for overlapping an earlier draw: {skipped or 'none'}")
+    # g.Index is the row label, so .loc recovers the full rows in draw order
+    return shuffled.loc[[c.Index for c in chosen]]
+
+
+def build_loci_table(mane: pd.DataFrame, drawn: pd.DataFrame) -> pd.DataFrame:
+    """Paper loci + drawn genes -> the config/loci.tsv table, sorted and checked."""
+    loci = pd.concat([
+        mane.loc[mane["is_paper"]].assign(source="paper"),
+        drawn.assign(source="drawn"),
+    ])[LOCI_COLUMNS]
+    # sort_values applies `key` to each sort column separately; only chrom needs a rank
+    loci = loci.sort_values(
+        ["chrom", "tx_start"],
+        key=lambda col: col.map(CHROM_RANK) if col.name == "chrom" else col,
+        ignore_index=True,
+    )
+
+    assert len(loci) == len(PAPER_LOCI) + N_DRAW
+    assert (loci["source"] == "paper").sum() == len(PAPER_LOCI)
+    assert loci["gene"].is_unique
+    for a, b in combinations(loci.itertuples(), 2):   # all 120 pairs of the 16 loci
+        assert not overlaps(a.chrom, a.win_start, a.win_end,
+                            b.chrom, b.win_start, b.win_end), f"{a.gene} overlaps {b.gene}"
+    return loci
+
+
+# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     mane = load_mane_transcripts(GTF)
 
@@ -277,4 +340,23 @@ if __name__ == "__main__":
     print(f"\nEligible pool: window length median {win_len.median():,.0f} bp, "
           f"mean {win_len.mean():,.0f} bp -> 12 genes ~ {12 * win_len.mean() * 3:,.0f} AVI rows")
     print("Eligible pool by chromosome:",
-          pool["chrom"].value_counts().sort_index(key=lambda s: s.str[3:].str.zfill(2)).to_dict())
+          pool["chrom"].value_counts().sort_index(key=lambda idx: idx.map(CHROM_RANK)).to_dict())
+
+    # --- Section 4 ---
+    drawn = draw_loci(pool, N_DRAW, SEED)
+    print(f"\nDrawn (seed {SEED}, in draw order): {', '.join(drawn['gene'])}")
+
+    loci = build_loci_table(mane, drawn)
+    LOCI_OUT.parent.mkdir(exist_ok=True)
+    loci.to_csv(LOCI_OUT, sep="\t", index=False)
+
+    win_len = loci["win_end"] - loci["win_start"] + 1
+    print(f"\nWrote {LOCI_OUT}:")
+    print(loci.assign(win_len=win_len)[
+        ["gene", "source", "chrom", "strand", "mane_transcript", "win_len", "n_plp", "n_blb"]
+    ].to_string(index=False))
+    n_lab = loci["n_plp"] + loci["n_blb"]
+    print(f"\nTotal: {win_len.sum():,} bp -> {3 * win_len.sum():,} AVI rows; "
+          f"{loci['n_plp'].sum():,} P/LP + {loci['n_blb'].sum():,} B/LB = {n_lab.sum():,} labelled SNVs")
+    print(f"Largest gene share of labels: {loci.loc[n_lab.idxmax(), 'gene']} "
+          f"{n_lab.max() / n_lab.sum():.0%} (was 73% with the four paper loci alone)")

@@ -140,7 +140,8 @@ cost: isoform-specific effects are not modelled. The four paper loci, verified 2
 BRCA1 ENST00000357654.9, HBB ENST00000335295.4, DNM1 ENST00000372923.8, PLA2G7
 ENST00000274793.12. Together they give 617,157 AVI rows (window length × 3 alts).
 
-Expected scale: ~3–4M AVI SNVs across 16 loci; ~10–20k ClinVar-labelled SNVs.
+Actual scale (seed 2026 draw, 27 Nov 2026): 717,393 bp → 2,152,179 AVI SNVs across 16 loci;
+10,356 ClinVar-labelled SNVs at ≥1 star (2,159 P/LP, 8,197 B/LB; BRCA1 43% of labels).
 
 **Access (verified at Stage 0):** gnomAD, UCSC bigWigs and ClinVar all serve HTTP range
 requests, so we use remote region queries (ClinVar is still downloaded whole once, so
