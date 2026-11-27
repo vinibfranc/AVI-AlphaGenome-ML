@@ -2,3 +2,5 @@
 data/*
 !data/PROVENANCE.md
 .claude/
+# Working summaries (pipeline deck, methods draft): local only
+docs/
