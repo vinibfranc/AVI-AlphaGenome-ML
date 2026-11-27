@@ -6,6 +6,7 @@
 # Sources:
 #   avi     local tabix query on the AVI SNV score file (Permissive Use tier)
 #   gnomad  remote region query on the gnomAD v4.1 joint sites VCF (CC0)
+#   clinvar local region query on the ClinVar GRCh38 VCF; contigs renamed 17 -> chr17
 #
 # Regions are the MANE windows from loci.tsv. They are 1-based and inclusive, which is
 # also what a tabix region string "chr:start-end" means, so no conversion is needed.
@@ -20,12 +21,14 @@ PROV=data/PROVENANCE.md
 AVI=data/raw/alphagenome_variant_impact_score_snvs.tsv.gz
 GNOMAD_BASE=https://storage.googleapis.com/gcp-public-data--gnomad/release/4.1/vcf/joint
 GNOMAD_TBI=data/raw/gnomad_tbi
+CLINVAR=data/raw/clinvar.vcf.gz
 
 # --- Preconditions --------------------------------------------------------------
 for tool in tabix bcftools curl; do
   command -v "$tool" >/dev/null || { echo "missing $tool: run inside the avi env" >&2; exit 1; }
 done
 [[ -s $AVI && -s $AVI.tbi ]] || { echo "missing $AVI or its .tbi (see data/PROVENANCE.md)" >&2; exit 1; }
+[[ -s $CLINVAR && -s $CLINVAR.tbi ]] || { echo "missing $CLINVAR or its .tbi: run scripts/00_fetch_references.sh" >&2; exit 1; }
 
 # `read` below assigns columns by position, so refuse a loci.tsv with a different layout.
 expected_header=$'gene\tgene_id\tmane_transcript\tchrom\tstrand\ttx_start\ttx_end\twin_start\twin_end\tn_plp\tn_blb\tsource'
@@ -103,6 +106,42 @@ extract_gnomad() {
   fi
 }
 
+# --- ClinVar --------------------------------------------------------------------
+# Raw slice: every record overlapping the window, all variant types, all CLNSIG values.
+# ID is the ClinVar VariationID. The somatic ONC*/SCI* classification fields are not
+# extracted: our labels are germline classifications (CLNSIG).
+CLINVAR_FORMAT='%CHROM\t%POS\t%ID\t%REF\t%ALT\t%INFO/CLNSIG\t%INFO/CLNREVSTAT\t%INFO/CLNSIGCONF\t%INFO/CLNVC\t%INFO/GENEINFO\t%INFO/MC\t%INFO/ORIGIN\n'
+CLINVAR_HEADER=$'#CHROM\tPOS\tID\tREF\tALT\tCLNSIG\tCLNREVSTAT\tCLNSIGCONF\tCLNVC\tGENEINFO\tMC\tORIGIN'
+
+# extract_clinvar GENE CHROM WIN_START WIN_END
+extract_clinvar() {
+  local dest=$OUT/clinvar/$1.tsv.gz
+  # ClinVar names contigs 17, X, MT. Strip "chr" for the query; rename back in the output.
+  local cv_chrom=${2#chr}
+  if [[ $cv_chrom == M ]]; then cv_chrom=MT; fi
+  if [[ -s $dest ]]; then
+    echo "  clinvar: skip extraction (present)"
+  else
+    { echo "$CLINVAR_HEADER"
+      bcftools query -r "$cv_chrom:$3-$4" -f "$CLINVAR_FORMAT" "$CLINVAR" \
+        | awk 'BEGIN {FS = OFS = "\t"} {$1 = ($1 == "MT") ? "chrM" : "chr" $1; print}'
+    } | gzip -c > "$dest.part"
+    mv "$dest.part" "$dest"
+  fi
+  # records, SNVs, multi-ALT records (expected 0), rows whose chrom isn't the locus's
+  local n n_snv n_multi n_badchrom
+  read -r n n_snv n_multi n_badchrom < <(zcat "$dest" | awk -F'\t' -v c="$2" '!/^#/ {
+      n++; if (length($4) == 1 && length($5) == 1 && $5 != ".") s++
+      if ($5 ~ /,/) m++; if ($1 != c) b++
+    } END {print n + 0, s + 0, m + 0, b + 0}')
+  if (( n > 0 && n_multi == 0 && n_badchrom == 0 )); then
+    echo "  clinvar: $n records ($n_snv SNVs), chrom = $2 OK"
+  else
+    echo "  clinvar: $n records, $n_multi multi-allelic, $n_badchrom wrong chrom  FAILED" >&2
+    n_fail=$((n_fail + 1))
+  fi
+}
+
 # One PROVENANCE row for all gnomAD queries, added on the first run only.
 log_gnomad_provenance() {
   if grep -q 'gnomad.joint.v4.1' "$PROV"; then return; fi
@@ -111,7 +150,7 @@ log_gnomad_provenance() {
 }
 
 # --- Main loop over the loci ----------------------------------------------------
-mkdir -p "$OUT/avi" "$OUT/gnomad" "$GNOMAD_TBI"
+mkdir -p "$OUT/avi" "$OUT/gnomad" "$OUT/clinvar" "$GNOMAD_TBI"
 
 # Process substitution `< <(...)`, not `tail ... | while`: a piped loop runs in a
 # subshell, so changes to n_fail inside it would be lost when it ends.
@@ -121,6 +160,7 @@ while IFS=$'\t' read -r gene _gene_id _tx chrom _strand _tx_start _tx_end \
   echo "$gene $region"
   extract_avi "$gene" "$region" $(( (win_end - win_start + 1) * 3 ))
   extract_gnomad "$gene" "$chrom" "$region"
+  extract_clinvar "$gene" "$chrom" "$win_start" "$win_end"
 done < <(tail -n +2 "$LOCI")
 log_gnomad_provenance
 
