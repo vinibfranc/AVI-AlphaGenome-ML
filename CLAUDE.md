@@ -153,6 +153,11 @@ and the extracted `.tsv.gz` is queried locally with tabix.
 
 ## 6. Column specification
 
+Decisions below were settled in `notebooks/00_explore_sources.ipynb` (27–28 Nov 2026);
+its final "Decisions" table is the detailed spec for `03_build_features.py`. Annotation
+rules and cut-offs live in `scripts/annotation.py`; slice parsing in `scripts/slices.py`.
+One row per AVI SNV: 2,152,179 rows.
+
 ### Keys (not features)
 | Column | Type | Source |
 |---|---|---|
@@ -161,31 +166,34 @@ and the extracted `.tsv.gz` is queried locally with tabix.
 | `ref` | str | AVI file |
 | `alt` | str | AVI file |
 | `variant_id` | str | constructed `chrom:pos:ref>alt` |
-| `gene` | str | GENCODE interval the variant falls in — **needed for grouped CV** |
+| `gene` | str | the study locus (MANE window, `config/loci.tsv`) the variant falls in — **the grouped-CV key** |
 
 ### Target (homework 2)
 | Column | Type | Source |
 |---|---|---|
-| `clinvar_class` | binary | ClinVar: Pathogenic/Likely pathogenic = 1, Benign/Likely benign = 0, everything else dropped |
-| `clinvar_review_status` | str | keep for filtering; consider restricting to ≥1 star |
+| `clinvar_class` | binary | ClinVar SNV (ALT in A/C/G/T): CLNSIG P/LP = 1, B/LB = 0, everything else missing. Requires ≥1 star and GENEINFO naming the locus gene; no ORIGIN filter. 10,356 labels (2,159 P/LP, 8,197 B/LB); matches `config/loci.tsv` |
+| `clinvar_stars` | int | review stars from CLNREVSTAT; metadata, not a feature |
 
 ### Features
 | # | Column | Type | Source | Rationale |
 |---|---|---|---|---|
-| 1 | `avi_phred` | float | AVI file | The single DeepMind-derived feature. Also the baseline comparator |
-| 2 | `phastcons470` | float | UCSC bigWig | Conservation; an AVI input |
-| 3 | `phylop_cactus241` | float | UCSC bigWig `cactus241way.phyloP.bw` | Conservation (phyloP: signed, + = conserved, − = fast-evolving); an AVI input |
-| 4 | `gnomad_af_log` | float | gnomAD v4.1 **joint** | log10(AF + 1e-8). Extract both `AF_joint` (pooled AF) and `fafmax_faf95_max_joint` (popmax filtering AF, i.e. AVI's training-label variable); choose after exploration. Treatment of SNVs absent from gnomAD is also decided then. **See confound note below** |
-| 5 | `dist_to_splice` | int | GENCODE | min distance to nearest exon–intron boundary; cap at e.g. 500 |
-| 6 | `region_class` | categorical | GENCODE | one of: cds, utr5, utr3, intron_proximal (≤8 bp), intron_deep, upstream, downstream |
+| 1 | `avi_phred` | float | AVI file | The single DeepMind-derived feature. Also the baseline comparator. `PHRED`, not `raw_score`: same ranking, finer resolution (raw_score is stored to ~4 s.f.) |
+| 2 | `phastcons470` | float | UCSC bigWig | Conservation; an AVI input. **NaN kept** where UCSC has no score (1.9% of positions, mostly repeats); imputed with constant 0 inside each model pipeline, no indicator |
+| 3 | `phylop_cactus241` | float | UCSC bigWig `cactus241way.phyloP.bw` | Conservation (phyloP: signed, + = conserved, − = fast-evolving); an AVI input. Complete |
+| 4 | `gnomad_af_log` | float | gnomAD v4.1 **joint** | log10(AF_joint + 1e-8) if the SNV is observed (AC_joint > 0 **and** FILTER = PASS), else −8 (absent, AC = 0 and non-PASS alike). `fafmax_faf95_max_joint` (AVI's label variable) is descriptive only: undefined for singletons. **See confound note below** |
+| 5 | `dist_to_splice` | int | GENCODE MANE | bases to the nearest exon–intron junction (adjacent bases = 1), **capped at 100**; single-exon SOX4 takes the cap |
+| 6 | `region_class` | categorical | GENCODE MANE | one of: cds (incl. stop codon), utr5, utr3, intron_proximal (≤8 bp), intron_deep, upstream, downstream |
 | 7 | `substitution_type` | categorical | ref/alt | transition vs transversion, or 6-class collapsed substitution |
 | 8 | `trinuc_context` | categorical | hg38 FASTA | ref base plus 1 bp either side |
 | 9 | `is_cpg` | bool | hg38 FASTA | variant in a CpG dinucleotide |
 | 10 | `gc_200bp` | float | hg38 FASTA | local GC fraction, 200 bp window |
-| 11 | `rel_pos_in_gene` | float | GENCODE | position normalised 0–1 along the transcript |
+| 11 | `rel_pos_in_gene` | float | GENCODE MANE | position along the transcript, 5′ end = 0, 3′ end = 1; flanks **clipped** to 0 / 1 |
+| 12 | `coding_consequence` | categorical | GENCODE MANE + hg38 | synonymous / missense / nonsense / start_lost / stop_lost / non-coding, from the MANE codon (CDS + stop codon). Added 28 Nov 2026: AVI's own inputs include VEP consequences, and within CDS consequence nearly determines the label (nonsense 99.9% P/LP, synonymous 0.2%). Validated against ClinVar MC |
 
-Eleven features, mixed continuous and categorical. Satisfies the ≥4 non-target column
-requirement with room to drop weak ones.
+Twelve features, mixed continuous and categorical. Satisfies the ≥4 non-target column
+requirement with room to drop weak ones. Still to choose when planning
+`03_build_features.py`: the `substitution_type` classes, how `trinuc_context` is
+encoded, and the exact `gc_200bp` window.
 
 ### Confound to state explicitly in the README
 `gnomad_af_log` is close to AVI's own training label (AF thresholded at 0.001), and
@@ -193,6 +201,21 @@ ClinVar pathogenic variants are rare by construction. So allele frequency will l
 strong, and `avi_phred` and `gnomad_af_log` will correlate. **Name this rather than
 hiding it**, and run the supervised models both with and without `gnomad_af_log`. The
 contrast is one of the more interesting things the project can report.
+
+Measured (notebook §3): 78% of P/LP vs 36% of B/LB SNVs have no PASS-observed allele;
+no P/LP SNV has AF_joint > 0.001, against 10.7% of B/LB.
+
+### Other caveats for the README (from the exploration notebook)
+- **Selection bias:** the locus rule favours clinically well-tested, shorter genes; the
+  100 kb span cap removed 472 label-rich genes.
+- **MANE only:** one transcript per gene, so isoform-specific effects are not modelled.
+- **gnomAD detection power varies:** AN is bimodal (~1.5e5 genome-only vs ~1.6e6
+  exome-covered) and lower on chrX, so "absent" means less in introns and on chrX.
+- **Label ascertainment:** 1,253 labelled intronic SNVs sit 11–20 bp from a junction,
+  almost all B/LB (clinical panels sequence exons ± ~20 bp); a model can learn
+  sequencing practice there rather than biology.
+- **Labels track consequence and region:** nonsense/splice-site ~99% P/LP, synonymous
+  0.2%, deep intronic 0.7%; BRCA1 still holds 43% of labels.
 
 ---
 
@@ -266,6 +289,8 @@ scripts/                # numbered in run order
   01_select_loci.py       # MANE windows + ClinVar counts -> seeded draw -> config/loci.tsv
   02_extract_slices.sh    # per-locus region queries: AVI, gnomAD, ClinVar, bigWigs, hg38.2bit
   03_build_features.py    # join slices into data/features.parquet
+  slices.py               # helper (not a step): load data/interim slices, one frame per source
+  annotation.py           # helper (not a step): MANE transcript models and annotation features
 notebooks/
   00_explore_sources.ipynb  # EDA of raw slices; ends in the feature-decisions table
   hw1_unsupervised.ipynb
@@ -294,3 +319,8 @@ environment.yml
 - AUPRC not AUROC (section 8).
 - AVI is one feature and the baseline — not the target, and not excluded (section 6).
 - Honest negative results are acceptable outputs and should not be engineered away.
+- Feature and label rules in section 6, settled by the exploration notebook
+  (`notebooks/00_explore_sources.ipynb`, decisions table): labels at ≥1 star with GENEINFO
+  naming the locus gene; `gnomad_af_log` from PASS-observed AF_joint, else −8; phastCons NaN
+  imputed in-pipeline; `dist_to_splice` cap 100; `rel_pos_in_gene` clipped.
+- 12 features, not 11: `coding_consequence` added 28 Nov 2026 (section 6).
