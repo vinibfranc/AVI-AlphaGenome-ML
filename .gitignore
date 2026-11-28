@@ -2,5 +2,6 @@
 data/*
 !data/PROVENANCE.md
 .claude/
+__pycache__/
 # Working summaries (pipeline deck, methods draft): local only
 docs/
