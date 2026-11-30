@@ -31,6 +31,20 @@ VKEY = ["gene", "chrom", "pos", "ref", "alt"]   # one variant
 PKEY = ["gene", "chrom", "pos"]                 # one position (per-base sources)
 AF_PSEUDOCOUNT = 1e-8                           # gnomad_af_log = log10(AF + 1e-8); unobserved -> -8
 
+# Final layout (CLAUDE.md §6): keys, target, then features in the spec's numbering
+KEYS = ["chrom", "pos", "ref", "alt", "variant_id", "gene"]
+TARGET = ["clinvar_class", "clinvar_stars"]
+FEATURES = ["avi_phred", "phastcons470", "phylop_cactus241", "gnomad_af_log",
+            "dist_to_splice", "region_class", "substitution_type", "trinuc_context",
+            "is_cpg", "gc_200bp", "rel_pos_in_gene", "coding_consequence"]
+# Fixed category lists, so every homework gets the same one-hot columns in the same order
+CATEGORIES = {
+    "region_class": ["cds", "utr5", "utr3", "intron_proximal", "intron_deep", "upstream", "downstream"],
+    "coding_consequence": ["synonymous", "missense", "nonsense", "start_lost", "stop_lost", "non-coding"],
+    "substitution_type": annotation.SUBSTITUTIONS,
+    "trinuc_context": annotation.TRINUCS,
+}
+
 
 def check_rows(feat: pd.DataFrame, expected: int, step: str) -> None:
     """Every section must leave the number of rows unchanged."""
@@ -133,6 +147,61 @@ def add_target(feat: pd.DataFrame, clinvar: pd.DataFrame, loci: pd.DataFrame) ->
 
 
 # ---------------------------------------------------------------------------
+# Section 7: assemble, validate, write
+# ---------------------------------------------------------------------------
+def to_category(values: pd.Series, categories: list, name: str) -> pd.Series:
+    """Cast to a fixed-category dtype. A value outside `categories` would silently become
+    NaN in the cast, so check both directions first: nothing unexpected, nothing missing."""
+    seen = set(values.dropna().unique())
+    unexpected, absent = seen - set(categories), set(categories) - seen
+    if unexpected or absent:
+        raise AssertionError(f"{name}: unexpected {sorted(unexpected)}, never seen {sorted(absent)}")
+    return values.astype(pd.CategoricalDtype(categories))
+
+
+def assemble(feat: pd.DataFrame, loci: pd.DataFrame) -> pd.DataFrame:
+    """variant_id, final column order and dtypes."""
+    # built while chrom is still a plain string
+    feat = feat.assign(variant_id=feat["chrom"] + ":" + feat["pos"].astype(str) + ":"
+                       + feat["ref"] + ">" + feat["alt"])
+    # loci.tsv is sorted by chromosome, so unique() gives chromosome order
+    feat["gene"] = to_category(feat["gene"], loci["gene"].tolist(), "gene")
+    feat["chrom"] = to_category(feat["chrom"], loci["chrom"].unique().tolist(), "chrom")
+    for col, cats in CATEGORIES.items():
+        feat[col] = to_category(feat[col], cats, col)
+    feat["dist_to_splice"] = feat["dist_to_splice"].astype("int16")   # whole numbers 1..100
+    return feat[KEYS + TARGET + FEATURES].reset_index(drop=True)
+
+
+def validate(feat: pd.DataFrame, n_expected: int) -> None:
+    """The checks listed in the plan; any failure stops the script before writing."""
+    assert len(feat) == n_expected, "row count"
+    assert feat["variant_id"].is_unique, "variant_id not unique"
+    assert feat[KEYS].notna().all().all(), "missing key"
+
+    # Missing values: only phastCons may be NaN (3 SNVs per unscored position)
+    na = feat[FEATURES].isna().sum()
+    assert (na.drop("phastcons470") == 0).all(), f"unexpected NaN: {na[na > 0].to_dict()}"
+    assert na["phastcons470"] % 3 == 0, "phastCons NaN not whole positions"
+
+    # Ranges
+    assert feat["dist_to_splice"].between(1, annotation.DIST_CAP).all(), "dist_to_splice range"
+    assert feat["rel_pos_in_gene"].between(0, 1).all(), "rel_pos_in_gene range"
+    assert feat["gc_200bp"].between(0, 1).all(), "gc_200bp range"
+    assert feat["gnomad_af_log"].between(np.log10(AF_PSEUDOCOUNT), 1e-6).all(), "gnomad_af_log range"
+    assert (feat["avi_phred"] >= 0).all(), "avi_phred negative"
+
+    # Internal consistency of the sequence features
+    assert (feat["is_cpg"] == feat["trinuc_context"].astype(str).str.endswith("CG")).all(), "is_cpg"
+    assert (feat["trinuc_context"].astype(str).str[1]
+            == feat["substitution_type"].astype(str).str[0]).all(), "trinuc centre != substitution REF"
+
+
+def summary(feat: pd.DataFrame) -> pd.DataFrame:
+    return pd.DataFrame({"dtype": feat.dtypes.astype(str), "missing": feat.isna().sum()})
+
+
+# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     t0 = time.time()
 
@@ -185,4 +254,11 @@ if __name__ == "__main__":
     print(f"[6] clinvar_class: {n_lab:,} labelled ({int(feat['clinvar_class'].sum()):,} P/LP), "
           f"{len(feat) - n_lab:,} unlabelled; per-gene counts match config/loci.tsv")
 
-    print(f"\nsections 1-6 done in {time.time() - t0:.0f}s; columns: {list(feat.columns)}")
+    # --- Section 7 ---
+    feat = assemble(feat, loci)
+    validate(feat, n_expected)
+    OUT.parent.mkdir(exist_ok=True)
+    feat.to_parquet(OUT, engine="pyarrow", index=False)
+    print(f"[7] all checks passed; wrote {OUT.relative_to(slices.REPO)} "
+          f"({OUT.stat().st_size / 1e6:.1f} MB) in {time.time() - t0:.0f}s total\n")
+    print(summary(feat).to_string())
