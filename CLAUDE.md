@@ -183,17 +183,17 @@ One row per AVI SNV: 2,152,179 rows.
 | 4 | `gnomad_af_log` | float | gnomAD v4.1 **joint** | log10(AF_joint + 1e-8) if the SNV is observed (AC_joint > 0 **and** FILTER = PASS), else −8 (absent, AC = 0 and non-PASS alike). `fafmax_faf95_max_joint` (AVI's label variable) is descriptive only: undefined for singletons. **See confound note below** |
 | 5 | `dist_to_splice` | int | GENCODE MANE | bases to the nearest exon–intron junction (adjacent bases = 1), **capped at 100**; single-exon SOX4 takes the cap |
 | 6 | `region_class` | categorical | GENCODE MANE | one of: cds (incl. stop codon), utr5, utr3, intron_proximal (≤8 bp), intron_deep, upstream, downstream |
-| 7 | `substitution_type` | categorical | ref/alt | transition vs transversion, or 6-class collapsed substitution |
-| 8 | `trinuc_context` | categorical | hg38 FASTA | ref base plus 1 bp either side |
-| 9 | `is_cpg` | bool | hg38 FASTA | variant in a CpG dinucleotide |
-| 10 | `gc_200bp` | float | hg38 FASTA | local GC fraction, 200 bp window |
+| 7 | `substitution_type` | categorical | ref/alt | 6 pyrimidine-strand classes C>A, C>G, C>T, T>A, T>C, T>G (A/G-reference SNVs complemented). Not Ts/Tv: that would merge C>T (20.7% P/LP) with T>C (6.8%) |
+| 8 | `trinuc_context` | categorical | hg38 | ref base ±1 bp on the pyrimidine strand (reverse-complemented when REF is A/G): 32 contexts, kept separate from `substitution_type`; one-hot encoding happens in each model pipeline |
+| 9 | `is_cpg` | bool | hg38 | REF is the C or the G of a CpG on the + strand (equivalently, context ends in CG) |
+| 10 | `gc_200bp` | float | hg38 | G/C fraction of the 100 bp on each side, **excluding** the variant base (exactly 200 bases) |
 | 11 | `rel_pos_in_gene` | float | GENCODE MANE | position along the transcript, 5′ end = 0, 3′ end = 1; flanks **clipped** to 0 / 1 |
 | 12 | `coding_consequence` | categorical | GENCODE MANE + hg38 | synonymous / missense / nonsense / start_lost / stop_lost / non-coding, from the MANE codon (CDS + stop codon). Added 28 Nov 2026: AVI's own inputs include VEP consequences, and within CDS consequence nearly determines the label (nonsense 99.9% P/LP, synonymous 0.2%). Validated against ClinVar MC |
 
 Twelve features, mixed continuous and categorical. Satisfies the ≥4 non-target column
-requirement with room to drop weak ones. Still to choose when planning
-`03_build_features.py`: the `substitution_type` classes, how `trinuc_context` is
-encoded, and the exact `gc_200bp` window.
+requirement with room to drop weak ones. Built by `scripts/03_build_features.py`
+(30 Nov 2026); categoricals are stored with fixed category lists so every homework sees
+the same one-hot columns.
 
 ### Confound to state explicitly in the README
 `gnomad_af_log` is close to AVI's own training label (AF thresholded at 0.001), and
@@ -202,8 +202,10 @@ strong, and `avi_phred` and `gnomad_af_log` will correlate. **Name this rather t
 hiding it**, and run the supervised models both with and without `gnomad_af_log`. The
 contrast is one of the more interesting things the project can report.
 
-Measured (notebook §3): 78% of P/LP vs 36% of B/LB SNVs have no PASS-observed allele;
-no P/LP SNV has AF_joint > 0.001, against 10.7% of B/LB.
+Measured (notebook §3, final labels): 78% of P/LP vs 36% of B/LB SNVs have no
+PASS-observed allele; AF_joint > 0.001 for 1 of 2,159 P/LP (the HBB sickle-cell variant,
+AF 0.27%, a recessive allele kept common by heterozygote advantage) against 10.6% of B/LB.
+That one variant is exactly the kind AVI's frequency-based training label would call benign.
 
 ### Other caveats for the README (from the exploration notebook)
 - **Selection bias:** the locus rule favours clinically well-tested, shorter genes; the
