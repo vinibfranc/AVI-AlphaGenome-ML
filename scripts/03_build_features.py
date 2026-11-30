@@ -1,0 +1,111 @@
+#!/usr/bin/env python
+"""Build data/features.parquet: one row per AVI SNV, with keys, target and 12 features.
+
+Spec: CLAUDE.md §6 and the decisions table at the end of
+notebooks/00_explore_sources.ipynb. Inputs are the per-locus slices in data/interim/
+(scripts/02_extract_slices.sh), config/loci.tsv and the GENCODE GTF. Parsing lives in
+scripts/slices.py, annotation rules in scripts/annotation.py and the label rule in
+scripts/labels.py, so this script only assembles.
+
+The frame `feat` starts as AVI's SNVs and grows one section at a time through left
+joins; each section checks the row count is unchanged.
+
+Run from the repo root:  python scripts/03_build_features.py
+"""
+import time
+
+import numpy as np
+import pandas as pd
+
+# Running `python scripts/03_build_features.py` puts scripts/ on sys.path, so the
+# helper modules import directly.
+import annotation
+import labels
+import slices
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+OUT = slices.REPO / "data" / "features.parquet"
+VKEY = ["gene", "chrom", "pos", "ref", "alt"]   # one variant
+PKEY = ["gene", "chrom", "pos"]                 # one position (per-base sources)
+AF_PSEUDOCOUNT = 1e-8                           # gnomad_af_log = log10(AF + 1e-8); unobserved -> -8
+
+
+def check_rows(feat: pd.DataFrame, expected: int, step: str) -> None:
+    """Every section must leave the number of rows unchanged."""
+    if len(feat) != expected:
+        raise AssertionError(f"{step}: {len(feat):,} rows, expected {expected:,}")
+
+
+# ---------------------------------------------------------------------------
+# Section 1: load the slices; AVI's SNVs are the base table
+# ---------------------------------------------------------------------------
+def load_inputs() -> dict:
+    sources = ["avi", "phastcons470", "phylop_cactus241", "gnomad", "clinvar", "sequence"]
+    return {s: slices.load_source(s) for s in sources}
+
+
+def base_table(avi: pd.DataFrame) -> pd.DataFrame:
+    """Keys plus avi_phred. PHRED, not raw_score (notebook §1 decision)."""
+    return avi[VKEY + ["PHRED"]].rename(columns={"PHRED": "avi_phred"})
+
+
+# ---------------------------------------------------------------------------
+# Section 2: per-position conservation scores
+# ---------------------------------------------------------------------------
+def add_conservation(feat: pd.DataFrame, phastcons: pd.DataFrame, phylop: pd.DataFrame) -> pd.DataFrame:
+    """phastcons470 (NaN kept where UCSC has no score) and phylop_cactus241.
+
+    many_to_one: the three SNVs at a position share that position's single score.
+    """
+    for src, col in [(phastcons, "phastcons470"), (phylop, "phylop_cactus241")]:
+        feat = feat.merge(src[PKEY + [col]], on=PKEY, how="left", validate="many_to_one")
+    return feat
+
+
+# ---------------------------------------------------------------------------
+# Section 3: gnomAD allele frequency
+# ---------------------------------------------------------------------------
+def add_gnomad(feat: pd.DataFrame, gnomad: pd.DataFrame) -> pd.DataFrame:
+    """gnomad_af_log = log10(AF_joint + 1e-8) if observed (AC > 0 and PASS), else -8.
+
+    Absent SNVs, records with AC = 0 and non-PASS records are all "not observed"
+    (notebook §3 decision).
+    """
+    snv = gnomad.loc[gnomad["ref"].str.len().eq(1) & gnomad["alt"].str.len().eq(1)]
+    observed = snv.loc[snv["AC_joint"].gt(0) & snv["FILTER"].eq("PASS"), VKEY + ["AF_joint"]]
+    feat = feat.merge(observed, on=VKEY, how="left", validate="one_to_one")
+    feat["gnomad_af_log"] = np.log10(feat["AF_joint"].fillna(0) + AF_PSEUDOCOUNT)
+    return feat.drop(columns="AF_joint")
+
+
+# ---------------------------------------------------------------------------
+if __name__ == "__main__":
+    t0 = time.time()
+
+    # --- Section 1 ---
+    data = load_inputs()
+    feat = base_table(data["avi"])
+    loci = slices.load_loci()
+    n_expected = int((3 * (loci["win_end"] - loci["win_start"] + 1)).sum())
+    check_rows(feat, n_expected, "section 1")
+    print(f"[1] base table: {len(feat):,} AVI SNVs (= 3 x total window length) "
+          f"in {time.time() - t0:.0f}s")
+
+    # --- Section 2 ---
+    feat = add_conservation(feat, data["phastcons470"], data["phylop_cactus241"])
+    check_rows(feat, n_expected, "section 2")
+    print(f"[2] conservation: phastcons470 NaN on {feat['phastcons470'].isna().sum():,} rows "
+          f"(= 3 x {feat['phastcons470'].isna().sum() // 3:,} positions); "
+          f"phylop_cactus241 NaN on {feat['phylop_cactus241'].isna().sum():,}")
+
+    # --- Section 3 ---
+    feat = add_gnomad(feat, data["gnomad"])
+    check_rows(feat, n_expected, "section 3")
+    observed = feat["gnomad_af_log"] > np.log10(AF_PSEUDOCOUNT)
+    print(f"[3] gnomAD: {observed.sum():,} SNVs observed (AC > 0 and PASS), "
+          f"{observed.mean():.1%}; gnomad_af_log range "
+          f"{feat['gnomad_af_log'].min():.2f} to {feat['gnomad_af_log'].max():.2f}")
+
+    print(f"\nsections 1-3 done in {time.time() - t0:.0f}s; columns so far: {list(feat.columns)}")
