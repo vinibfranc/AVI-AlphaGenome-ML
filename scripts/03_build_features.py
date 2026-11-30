@@ -81,6 +81,58 @@ def add_gnomad(feat: pd.DataFrame, gnomad: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
+# Section 4: annotation relative to the MANE Select transcript
+# ---------------------------------------------------------------------------
+def add_annotation(feat: pd.DataFrame, models: dict) -> pd.DataFrame:
+    """region_class, dist_to_splice (cap 100), rel_pos_in_gene (clipped) per position,
+    then coding_consequence per SNV (it depends on ALT)."""
+    positions = feat[PKEY].drop_duplicates()
+    positions = positions.assign(
+        region_class=annotation.region_class(positions, models),
+        dist_to_splice=annotation.dist_to_splice(positions, models),
+        rel_pos_in_gene=annotation.rel_pos_in_gene(positions, models),
+    )
+    feat = feat.merge(positions, on=PKEY, how="left", validate="many_to_one")
+    feat["coding_consequence"] = annotation.coding_consequence(feat, models)
+    return feat
+
+
+# ---------------------------------------------------------------------------
+# Section 5: sequence context (hg38, window +/-100 bp)
+# ---------------------------------------------------------------------------
+def add_sequence_context(feat: pd.DataFrame, sequence: pd.DataFrame) -> pd.DataFrame:
+    """substitution_type, trinuc_context, is_cpg, gc_200bp.
+
+    sequence_context returns a frame aligned to feat's index, so it attaches by index
+    (join) rather than by key (merge).
+    """
+    arrays = annotation.genome_arrays(sequence)
+    return feat.join(annotation.sequence_context(feat, arrays))
+
+
+# ---------------------------------------------------------------------------
+# Section 6: target
+# ---------------------------------------------------------------------------
+def add_target(feat: pd.DataFrame, clinvar: pd.DataFrame, loci: pd.DataFrame) -> pd.DataFrame:
+    """clinvar_class (1 = P/LP, 0 = B/LB, <NA> = unlabelled) and clinvar_stars."""
+    lab = labels.clinvar_labels(clinvar)
+    feat = feat.merge(lab, on=VKEY, how="left", validate="one_to_one")
+
+    # No label may be lost in the join (a labelled SNV missing from AVI would vanish)
+    n_found = int(feat["clinvar_class"].notna().sum())
+    if n_found != len(lab):
+        raise AssertionError(f"{len(lab) - n_found} labelled SNVs not among AVI's SNVs")
+
+    # Per-gene counts must equal those 01_select_loci.py computed with pysam
+    counts = feat.groupby(["gene", "clinvar_class"]).size().unstack(fill_value=0)
+    counts = counts.reindex(loci["gene"])
+    expected = loci.set_index("gene")
+    if not ((counts[1] == expected["n_plp"]).all() and (counts[0] == expected["n_blb"]).all()):
+        raise AssertionError("label counts differ from config/loci.tsv")
+    return feat
+
+
+# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     t0 = time.time()
 
@@ -108,4 +160,29 @@ if __name__ == "__main__":
           f"{observed.mean():.1%}; gnomad_af_log range "
           f"{feat['gnomad_af_log'].min():.2f} to {feat['gnomad_af_log'].max():.2f}")
 
-    print(f"\nsections 1-3 done in {time.time() - t0:.0f}s; columns so far: {list(feat.columns)}")
+    # --- Section 4 ---
+    models = annotation.build_models(slices.load_mane_features(annotation.MODEL_FEATURES),
+                                     data["sequence"])
+    feat = add_annotation(feat, models)
+    check_rows(feat, n_expected, "section 4")
+    per_position = feat.drop_duplicates(PKEY)["region_class"].value_counts()
+    print(f"[4] region_class (positions): {per_position.to_dict()}")
+    print(f"    coding_consequence (SNVs): {feat['coding_consequence'].value_counts().to_dict()}")
+    print(f"    dist_to_splice {feat['dist_to_splice'].min():.0f}-{feat['dist_to_splice'].max():.0f}; "
+          f"rel_pos_in_gene {feat['rel_pos_in_gene'].min():.0f}-{feat['rel_pos_in_gene'].max():.0f}")
+
+    # --- Section 5 ---
+    feat = add_sequence_context(feat, data["sequence"])
+    check_rows(feat, n_expected, "section 5")
+    print(f"[5] substitution_type: {feat['substitution_type'].value_counts().sort_index().to_dict()}")
+    print(f"    trinuc_context: {feat['trinuc_context'].nunique()} contexts; is_cpg {feat['is_cpg'].mean():.2%}; "
+          f"gc_200bp {feat['gc_200bp'].min():.2f}-{feat['gc_200bp'].max():.2f}")
+
+    # --- Section 6 ---
+    feat = add_target(feat, data["clinvar"], loci)
+    check_rows(feat, n_expected, "section 6")
+    n_lab = int(feat["clinvar_class"].notna().sum())
+    print(f"[6] clinvar_class: {n_lab:,} labelled ({int(feat['clinvar_class'].sum()):,} P/LP), "
+          f"{len(feat) - n_lab:,} unlabelled; per-gene counts match config/loci.tsv")
+
+    print(f"\nsections 1-6 done in {time.time() - t0:.0f}s; columns: {list(feat.columns)}")
