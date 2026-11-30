@@ -25,6 +25,11 @@ MODEL_FEATURES = ("exon", "CDS", "UTR", "stop_codon")
 DIST_CAP = 100      # bp; AVI and label signals are flat beyond this
 PROXIMAL_BP = 8     # intronic bases from a junction counted as intron_proximal
 
+# Sequence-context definitions (decided 30 Nov 2026, planning 03_build_features.py)
+GC_FLANK = 100      # bp each side of the variant for gc_200bp; the variant base is excluded
+SUBSTITUTIONS = ["C>A", "C>G", "C>T", "T>A", "T>C", "T>G"]          # pyrimidine strand
+TRINUCS = [f"{a}{c}{b}" for c in "CT" for a in "ACGT" for b in "ACGT"]  # 32, centre C or T
+
 
 def complement(base: str) -> str:
     return base.translate(_COMPLEMENT)
@@ -181,3 +186,58 @@ def coding_consequence(df: pd.DataFrame, models: dict) -> pd.Series:
                 labels.append("missense")
         out.loc[sub.index[coding]] = labels
     return out
+
+
+# ---------------------------------------------------------------------------
+# Sequence context (hg38 sequence slice: each window ±100 bp, one row per base)
+# ---------------------------------------------------------------------------
+def genome_arrays(sequence: pd.DataFrame) -> dict:
+    """gene -> (first 1-based position, upper-case base array). Index = pos - first."""
+    arrays = {}
+    for gene, s in sequence.groupby("gene"):
+        pos = s["pos"].to_numpy()
+        assert (np.diff(pos) == 1).all(), f"{gene}: sequence positions not consecutive"
+        arrays[gene] = (int(pos[0]), s["base"].str.upper().to_numpy(dtype="U1"))
+    return arrays
+
+
+def sequence_context(df: pd.DataFrame, arrays: dict, flank: int = GC_FLANK) -> pd.DataFrame:
+    """substitution_type, trinuc_context, is_cpg and gc_200bp for each SNV in `df`.
+
+    substitution_type and trinuc_context are on the pyrimidine strand: an SNV whose REF is
+    A or G is described from the other strand (triplet reverse-complemented, ALT
+    complemented), so G>A in C.G.T becomes C>T in A.C.G. is_cpg is strand-independent:
+    REF is the C or the G of a CpG on the + strand. gc_200bp is the G/C fraction of the
+    `flank` bases on each side, excluding the variant base itself.
+    """
+    n = len(df)
+    prev, nxt = np.empty(n, dtype="U1"), np.empty(n, dtype="U1")
+    gc = np.empty(n)
+    pos_all = df["pos"].to_numpy()
+    # .indices gives each gene's rows as POSITIONS (0..n-1), so plain numpy indexing works
+    for gene, rows in df.groupby("gene").indices.items():
+        first, bases = arrays[gene]
+        i = pos_all[rows] - first                         # 1-based pos -> array index
+        assert (i - flank >= 0).all() and (i + flank < len(bases)).all(), f"{gene}: window past padding"
+        prev[rows], nxt[rows] = bases[i - 1], bases[i + 1]
+
+        is_gc = np.isin(bases, ["G", "C"])
+        csum = np.concatenate([[0], np.cumsum(is_gc)])    # csum[k] = G/C count in bases[:k]
+        window = csum[i + flank + 1] - csum[i - flank]    # bases i-flank .. i+flank inclusive
+        gc[rows] = (window - is_gc[i]) / (2 * flank)      # drop the variant base itself
+
+    ref = df["ref"].to_numpy(dtype="U1")
+    alt = df["alt"].to_numpy(dtype="U1")
+    flip = np.isin(ref, ["A", "G"])
+    comp = lambda a: np.char.translate(a, _COMPLEMENT)    # elementwise complement
+    c_ref = np.where(flip, comp(ref), ref)
+    c_alt = np.where(flip, comp(alt), alt)
+    five = np.where(flip, comp(nxt), prev)                # reverse complement swaps the flanks
+    three = np.where(flip, comp(prev), nxt)
+
+    return pd.DataFrame({
+        "substitution_type": np.char.add(np.char.add(c_ref, ">"), c_alt),
+        "trinuc_context": np.char.add(np.char.add(five, c_ref), three),
+        "is_cpg": ((ref == "C") & (nxt == "G")) | ((ref == "G") & (prev == "C")),
+        "gc_200bp": gc,
+    }, index=df.index)
