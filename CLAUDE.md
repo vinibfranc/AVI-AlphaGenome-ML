@@ -221,7 +221,7 @@ That one variant is exactly the kind AVI's frequency-based training label would 
 
 ---
 
-## 7. Homework 1 — unsupervised (due first)
+## 7. Homework 1 — unsupervised (done 1 Dec 2026)
 
 Requirements: ≥4 non-target columns, ≥100 rows, a dimensionality-reduction
 visualisation of the whole dataset, a clustering algorithm, and appropriate evaluation.
@@ -242,6 +242,35 @@ The interesting question, and the one the writeup should answer: **does unsuperv
 structure follow functional class, or does it just recover genomic region?** The
 honest expected answer is mostly region — say so if that is what happens. A clean
 negative result well evidenced is a better artefact than a forced positive.
+
+### As built (`notebooks/hw1_unsupervised.ipynb`, 30 Nov – 1 Dec 2026)
+Where the build refined the plan above. The notebook's §7 has the evidence table and the
+requirements checklist.
+
+| Decision | Choice | Why |
+|---|---|---|
+| Row sets | **W** = all 2,152,179 SNVs: scaler, PCA, k-means sweep. **L** = the 10,356 labelled SNVs: k-means refit, Ward, HDBSCAN, UMAP, every ClinVar score | Ward and HDBSCAN are O(n²); CDS is 58% of L but 5% of W |
+| Inputs | 7 features → 12 columns. Continuous, standardised with the scaler fitted on W: `phastcons470`, `phylop_cactus241`, `dist_to_splice`, `gc_200bp`, `rel_pos_in_gene`. One-hot, left 0/1: `is_cpg`, `substitution_type`. `trinuc_context` dropped (`is_cpg` + `substitution_type` are its collapsed form) | Standardising every one-hot gave trinuc 56% of the variance and PC1 + PC2 11%; as built PC1 + PC2 = 49% |
+| Held out as yardsticks | `region_class`, `coding_consequence`, `clinvar_class`, `avi_phred`, `gnomad_af_log`, `gene` | ARI against region is circular if region is an input; `avi_phred ≥ 20` alone gives ARI 0.849 against ClinVar, so AVI as an input would dominate |
+| Choosing k | Best silhouette, fixed in advance (k = 2 on W, k = 3 on L); k = 7, the number of region classes, reported alongside | ARI against ClinVar plays no part in choosing k |
+| Ward | scipy `linkage` + `fcluster`; asserted identical to sklearn `AgglomerativeClustering` | sklearn has no dendrogram |
+| HDBSCAN | `sklearn.cluster.HDBSCAN` on PC1–PC5 of L (≈ the 5 continuous inputs). Setting = best non-noise silhouette among settings with ≤ 50% noise → min_cluster_size = min_samples = 200 | On the 12 columns it recovers the one-hot lattice (ARI 0.78 against substitution type) |
+| UMAP | Secondary view of L, on PC1–PC5; umap defaults (15 neighbours, min_dist 0.1), seed 2026 | On the 12 columns 95.7% of a row's neighbours share its substitution type |
+| Reference partitions | `region_class`, `coding_consequence`, `gene`, `phyloP ≥ 2.27` (Zoonomia 5% FDR constraint cut; Sullivan et al. 2023, *Science* 380:eabn2937), `AVI PHRED ≥ 20`; scored exactly like clusterings | They give the ARI and AMI values a scale |
+
+**Result.** Structure follows conservation, then distance to a splice junction, **not**
+annotated region (ARI ≤ 0.14), so the "mostly region" expectation above was wrong. It
+agrees with ClinVar only through conservation, and less well than the single
+`phyloP ≥ 2.27` cut: ARI 0.50 against at most 0.20 for any clustering; AVI ≥ 20 reaches
+0.85. Negative results: no clustering beats that cut; HDBSCAN leaves 48.5% of L as noise
+that carries no signal (22.6% P/LP against 20.8% overall); 334 of L's 743 P/LP nonsense
+SNVs fall in a 90%-benign cluster, because per-position inputs cannot see the codon.
+
+**Carried into HW2.** Conservation is the strong single feature, so the question is what
+the rest add on top of it. `coding_consequence` is the clearest missing piece. The
+P/LP-richest corner (highly conserved bases at a junction, 89–97% P/LP) is 41–64% COL3A1,
+so grouping CV by gene matters. 1,190 of the 1,253 intronic SNVs 11–20 bp from a junction
+form one cluster: the ascertainment pattern is learnable and worth checking.
 
 ---
 
@@ -326,3 +355,6 @@ environment.yml
   naming the locus gene; `gnomad_af_log` from PASS-observed AF_joint, else −8; phastCons NaN
   imputed in-pipeline; `dist_to_splice` cap 100; `rel_pos_in_gene` clipped.
 - 12 features, not 11: `coding_consequence` added 28 Nov 2026 (section 6).
+- HW1 as built (section 7, 1 Dec 2026): 7 inputs encoded as 12 columns; region,
+  consequence, AVI, allele frequency, ClinVar and gene held out as yardsticks; k by best
+  silhouette; HDBSCAN and UMAP on PC1–PC5 of the labelled rows.

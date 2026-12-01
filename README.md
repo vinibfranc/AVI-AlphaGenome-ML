@@ -23,6 +23,34 @@ AlphaGenome Variant Impact (AVI) scores every possible human SNV with a linear h
 ## Confound, stated up front
 AVI was trained on a gnomAD-frequency label (popmax filtering AF above 0.001 counts as benign), and ClinVar pathogenic variants are rare by construction. Here, 78% of P/LP SNVs are unobserved in gnomAD, against 36% of B/LB. Supervised models are therefore run with and without allele frequency.
 
+## Results
+
+### HW1: unsupervised structure ([`notebooks/hw1_unsupervised.ipynb`](notebooks/hw1_unsupervised.ipynb))
+- **Inputs:** clusters were built from seven public inputs: phastCons, phyloP, distance to a splice junction, GC, position in transcript, CpG and substitution class.
+- **Held out:** region, coding consequence, AVI, allele frequency, gene and ClinVar class were used only to judge the clusters.
+- **Methods:** PCA on all 2.15M SNVs; k-means, Ward and HDBSCAN; UMAP on the labelled SNVs.
+
+**Headline.** The structure follows conservation, then distance to a splice junction, not annotated region. It agrees with ClinVar only through conservation, and less well than a single published conservation cut. The table gives agreement with ClinVar class as the adjusted Rand index (ARI: 0 = chance, 1 = identical):
+
+| Partition of the 10,356 labelled SNVs | ARI vs ClinVar |
+|---|---|
+| Best clustering | 0.20 |
+| phyloP ≥ 2.27 (Zoonomia 5% FDR constraint threshold) | 0.50 |
+| AVI PHRED ≥ 20 (carries the confound above) | 0.85 |
+
+**Negative results.**
+- No clustering recovers annotated region (ARI ≤ 0.14). We had expected it to.
+- No clustering beats the single conservation cut at recovering ClinVar class.
+- HDBSCAN leaves 48.5% of labelled SNVs as noise, and the noise carries no signal (22.6% P/LP against 20.8% overall).
+- 334 of the 743 pathogenic nonsense SNVs land in a 90%-benign cluster. Per-position features can't see what the allele does to the codon.
+
+**Carried into HW2.**
+- **One gene dominates the most pathogenic-rich corner.** That corner is highly conserved bases at a junction, 89–97% P/LP, and 41–64% of it is COL3A1. That is one more reason to group cross-validation by gene.
+- **Ascertainment forms its own cluster.** 1,190 of the 1,253 benign SNVs 11–20 bp into introns cluster together. That reflects sequencing practice, which a supervised model could learn.
+
+### HW2: supervised
+In progress.
+
 ## Other caveats
 - **Gene selection:** the loci favour clinically well-tested, shorter genes.
 - **One transcript per gene:** isoforms aren't modelled.
@@ -32,10 +60,8 @@ AVI was trained on a gnomAD-frequency label (popmax filtering AF above 0.001 cou
 
 ## Status
 - [x] Data pipeline and exploration
-- [ ] HW1: unsupervised structure (PCA, clustering). Does it follow function, or only genomic region?
+- [x] HW1: unsupervised structure (PCA, k-means, Ward, HDBSCAN, UMAP). Does it follow function, or only genomic region?
 - [ ] HW2: supervised (grouped nested CV, AUPRC). AVI alone vs public features.
-
-No results yet.
 
 ## Reproduce
 ```bash
@@ -46,4 +72,5 @@ bash scripts/00_fetch_references.sh   # GENCODE GTF, ClinVar VCF (MD5-checked)
 python scripts/01_select_loci.py      # -> config/loci.tsv
 bash scripts/02_extract_slices.sh     # per-locus slices -> data/interim/ (remote queries)
 python scripts/03_build_features.py   # -> data/features.parquet (validated)
+jupyter nbconvert --to notebook --execute --inplace notebooks/hw1_unsupervised.ipynb   # HW1, ~4 min
 ```
