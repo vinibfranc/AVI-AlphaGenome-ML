@@ -274,7 +274,7 @@ form one cluster: the ascertainment pattern is learnable and worth checking.
 
 ---
 
-## 8. Homework 2 — supervised
+## 8. Homework 2 — supervised (done 4 Dec 2026)
 
 Requirements: train a classifier or regressor, evaluate with cross-validation, tune
 hyperparameters using the CV results.
@@ -294,6 +294,52 @@ Plan:
 6. Tune with `GridSearchCV` or `RandomizedSearchCV` **inside** the CV loop (nested CV),
    not on the same folds used for reporting.
 7. Report feature importances — permutation importance preferred over impurity-based.
+
+### As built (`notebooks/hw2_supervised.ipynb`, 1–4 Dec 2026)
+Where the build refined the plan above. The notebook's §8 has the summary table, the
+evidence table and the requirements checklist. Rows: the 10,356 labelled SNVs only.
+
+| Decision | Choice | Why |
+|---|---|---|
+| Outer CV | `StratifiedGroupKFold(5)` by gene. Deterministic: `shuffle` only breaks ties, so every seed gives the same folds. BRCA1 is fold 0 and COL3A1 fold 1, each alone; fold prevalence 0.113–0.317 | Untuned HGB scores the same pooled AUPRC as under leave-one-gene-out (0.966 against 0.965) at a third of the cost. Random-row folds score the untuned public model 0.986, grouped by gene 0.962: the leak is as large as the gap to AVI |
+| Inner CV | `StratifiedGroupKFold(3)` by gene inside each outer training set; `GridSearchCV(scoring="average_precision")`; outer test genes never enter tuning (asserted) | Whenever BRCA1 is in an outer training set it is an inner fold alone, so it counts for a third of the tuning score (`GridSearchCV` takes the unweighted mean of the inner folds) |
+| Reporting | Headline = pooled out-of-fold AUPRC on all 10,356 rows. Beside it, the paired per-fold difference from AVI on the same rows, and the count of folds above AVI. No significance tests | Fold prevalence varies threefold, so means of per-fold AUPRCs mix baselines; five folds are too few for a test |
+| AVI-scale check (`on_avi_scale`, §5) | Within each fold, keep the model's ranking but give it AVI's sorted values from that fold; re-pool | Pooled predictions come from five fold models with no shared scale. Models with AVI beat it in folds 2–3 yet sit 0.000–0.002 below it pooled; on AVI's scale they score 0.989–0.992. Rule: differences below ~0.01 are read per fold |
+| Feature sets | public (10; `trinuc_context` dropped), public − AF (9), public + AVI (11), public + AVI − AF (10); × LR, RF, HGB = 12 nested runs. Rankers: AVI, phyloP | The question, plus the confound contrast |
+| Encoding | LR: z-scored continuous + one-hot. RF: one-hot, unscaled. HGB: native categorical splits from the category dtype. phastCons NaN → 0 in every pipeline. One-hot categories fixed from the dtype | Scale only where the model needs it; every fold gets the same columns even when a category has no training rows |
+| Grids | LR `C` 1e-3…1e2 (6). RF 500 trees, `max_features` {0.1, 0.2, 0.4, 0.7} × `min_samples_leaf` {1, 3, 10} (12). HGB `learning_rate` {0.01, 0.03, 0.1} × `max_iter` {100, 300, 1000} × `max_leaf_nodes` {7, 15, 31} × `min_samples_leaf` {10, 30, 100} (81). HGB `early_stopping=False` | Widened from the first grids until the inner picks left the edges (inner picks only, never outer scores). HGB's early stopping uses an ungrouped validation split |
+| `nested_cv(family, features, **fixed)` | Returns `oof` (out-of-fold probabilities), `folds` (per-fold picks, inner and outer AUPRC), `inner` (every `cv_results_`) and `models` (the refit outer models); `**fixed` sets untuned estimator parameters | The refit models are reused by §6's intronic scoring and §7's importance |
+| Design checks (§5, once, HGB · public) | `trinuc_context` added: −0.007. `class_weight="balanced"`: +0.001, but mean P(P/LP) 0.244 against prevalence 0.208 (unweighted 0.209) | Decisions stand whatever the result; reported, not chosen by outer score |
+| Family explained | HGB alone in §5's curves and design checks, and in §6–§7; §5's headline and allele-frequency tables cover all 12 runs | The three families are within 0.008 of each other on every feature set |
+| Breakdowns (§6) | 12 subsets by consequence and region, three of them repeated without the 11–20 bp intronic band. Pooled within a subset, plus paired per fold only where the fold has ≥ 10 of each class | Per-fold AUPRC on a handful of P/LP is noise |
+| Ascertainment check (§6) | All intronic SNVs (~1.5 M) scored by their gene's outer-fold model; mean P(P/LP) by distance bin | Tests for a step at the panel edge, not only performance on labelled rows |
+| Permutation importance (§7) | Outer test folds, raw features before encoding, `average_precision`, 10 repeats. Groups (conservation, annotation, sequence context, AF, AVI) by `permuted_drop`, which reproduces sklearn's RNG scheme and matches it exactly on single features (asserted) | phastCons–phyloP ρ = 0.81; region, consequence and splice distance overlap |
+
+**Result.** Public features recover most of AVI's ranking, not all: pooled AUPRC 0.966
+(HGB; 0.962–0.966 over families) against AVI 0.988 and phyloP 0.823, below AVI in 30 of
+30 run-folds without AVI, and still 0.015–0.025 below on AVI's scale. In screening terms,
+at 90% recall the public model ranks 125 B/LB above its threshold, AVI 26. The gap is in
+missense (0.914 against 0.980; 0.951 on AVI's scale) and above all deep intron (0.046
+against 0.786, 22 P/LP, no per-fold check possible); the rest of the CDS is solved by
+consequence (0.998 against 0.997). The public model is consequence (permutation drop
+0.435) plus phyloP (0.203); with AVI added, AVI is 0.614 and nothing else above 0.020.
+Allele frequency adds 0.003–0.009 without AVI (mostly fold 4: DNM1, MYORG) and nothing
+with it; it hurts HBB (+0.026 without it), whose recessive P/LP are seen in gnomAD as
+often and at the same frequencies as its B/LB. Negative results: public + AVI never beats
+AVI pooled (gains only within folds, up to 0.015); no ascertainment artefact (mean
+P(P/LP) 0.024 in the band against 0.022 at 21–30 bp, no step at 20 bp); upstream's pooled
+gap (−0.452) is a transfer failure across genes, −0.005 within HBB's fold.
+
+**Carried into calibration (§9).**
+- Unweighted HGB is right on average (mean P 0.209, prevalence 0.208). That is
+  calibration in the large only; class weighting breaks it, so keep models unweighted.
+- Calibrate per fold, or on AVI's scale: pooled probabilities come from five fold models.
+- The out-of-fold probabilities live only in the notebook's memory
+  (`runs[(family, set)]["oof"]`, and `scores`). Calibration appended to
+  `hw2_supervised.ipynb` reuses them; a separate notebook must rerun the nested CV
+  (~11–15 min) or the project needs a second artefact beside `features.parquet`.
+- The non-coding calibration the paper asks about rests on thin data here: 22 deep
+  intronic P/LP, 27 in the 3′ UTR (20 of them in ATRIP) and 20 upstream (all in HBB).
 
 ---
 
@@ -358,3 +404,7 @@ environment.yml
 - HW1 as built (section 7, 1 Dec 2026): 7 inputs encoded as 12 columns; region,
   consequence, AVI, allele frequency, ClinVar and gene held out as yardsticks; k by best
   silhouette; HDBSCAN and UMAP on PC1–PC5 of the labelled rows.
+- HW2 as built (section 8, 4 Dec 2026): outer `StratifiedGroupKFold(5)` by gene, inner
+  3 by gene; headline = pooled out-of-fold AUPRC, with paired per-fold differences and the
+  AVI-scale check beside it; public feature set of 10 (`trinuc_context` dropped); no class
+  weighting; HGB is the family explained in §5's curves and checks and in §6–§7.
