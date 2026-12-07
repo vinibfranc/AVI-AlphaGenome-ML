@@ -2,12 +2,14 @@
 
 **How much of AlphaGenome's variant-prioritisation signal can public, non-deep-learning features recover?**
 
-AlphaGenome Variant Impact (AVI) scores every possible human SNV with a linear hypernetwork over 18 features, ten of them from AlphaGenome's deep-learning predictions (AlphaGenome Atlas, Google DeepMind, medRxiv preprint, 2026). This project compares AVI with conservation, annotation, sequence context and allele frequency at ranking ClinVar pathogenic above benign variants in 16 gene loci. It's an external version of the paper's ablation (Table S2), built as coursework for Imperial's *Machine Learning with Python* (scikit-learn).
+AlphaGenome Variant Impact (AVI) scores every possible human SNV with a linear hypernetwork over 18 features, ten of them from AlphaGenome's deep-learning predictions (AlphaGenome Atlas, Google DeepMind, medRxiv preprint, 2026). This project compares AVI with conservation, annotation, sequence context and allele frequency at ranking ClinVar pathogenic above benign variants in 16 gene loci. It's an external version of the paper's ablation (Table S2), built as coursework for Imperial's *Machine Learning with Python* (scikit-learn), with a PyTorch extension that retells the task as LLM post-training.
 
 **In short: most of it, but not all.**
 - Under gene-grouped nested cross-validation, gradient boosting on public features ranks ClinVar variants with AUPRC 0.966. AVI alone scores 0.988, and conservation alone 0.823.
 - AVI's lead holds in every fold. It sits in missense and, above all, deep intronic variants: 0.046 against 0.786, though only 22 deep intronic variants are pathogenic.
 - Unsupervised structure in the public features follows conservation, not annotated region.
+- Pooled, the public model's probabilities can be read at face value. Gene by gene they can't, and a recalibration map learned on other genes makes them worse.
+- In a PyTorch extension, a neural network, a Bradley–Terry reward model on within-gene pairs and an RL step with a KL anchor don't close the gap either. Within-gene pairs give the public probabilities with the lowest Brier score, and the cheapest decisions at a stated clinical cost. RL reaches its closed-form optimum and no further.
 
 ## Data
 - **AVI:** `alphagenome_variant_impact_score_snvs.tsv.gz` ("AVI SNV scores", hg38) from [alphagenome.google/downloads](https://alphagenome.google/downloads). It's a **Permissive Use** artifact. AVI feature attributions, splicing scores and the API are deliberately not used.
@@ -108,6 +110,90 @@ Pooled AUPRC ranks the predictions of five separately fitted fold models togethe
 - **Thin subsets.** The deep intronic result rests on 22 pathogenic SNVs in 7 genes, too few in any fold for a per-fold check.
 - **Five folds, two of them single genes (BRCA1, COL3A1).** No significance tests are run; the notebook reports per-fold consistency instead.
 
+### Calibration: can the probabilities be read at face value? (HW2 §9)
+AUPRC scores only the ranking: any monotone rescaling of a score leaves it unchanged. Clinical use needs probabilities. ClinGen maps a score to an ACMG evidence strength (PP3/BP4) only after calibrating it against labelled variants, and the Atlas paper calls for calibration standards for non-coding variants.
+- **Predictions:** the out-of-fold probabilities above; no new models.
+- **AVI as a probability:** a Platt map, that is a logistic regression of the label on PHRED, fitted on each outer training set.
+
+| Method | Mean P(P/LP) (prevalence 0.2085) | Calibration slope (1 is ideal; below 1, over-confident) | Brier score |
+|---|---|---|---|
+| AVI → Platt map | 0.2088 | 1.01 | 0.0137 |
+| HGB, public + AVI | 0.2075 | 0.67 | 0.0153 |
+| HGB, public | 0.2085 | 0.98 | 0.0268 |
+| HGB, public, class-weighted | 0.2440 | 0.98 | 0.0347 |
+
+- **Pooled, the public model is calibrated.** Its mean prediction equals the prevalence and its slope is 0.98.
+- **A two-parameter map of AVI beats every model built on top of it.**
+  - HGB with AVI added is over-confident (slope 0.67).
+  - A likely cause, not tested: tuning by AUPRC can't see calibration, so once AVI separates the classes the boosted trees keep pushing the log-odds outwards.
+- **Class weighting costs calibration.** It moves every prediction up, which the slope alone would miss.
+- **Gene by gene, every method errs in the same direction.**
+  - Fold 2 (HBB, TPM2, DONSON, PLA2G7) is under-predicted: 0.117–0.148 against an observed 0.171.
+  - Fold 4 (DNM1, MYORG, PLS3, PNPT1) is over-predicted: 0.128–0.146 against 0.113.
+  - AVI → Platt shares both errors, so they come from the genes, not from the models.
+- **Non-coding variants:**
+  - The public model over-predicts deep intronic variants 1.6-fold (0.0113 against 0.0071), mostly because of the ascertainment band.
+  - It under-predicts upstream ones (0.063 against 0.282), the transfer failure above.
+  - AVI → Platt is closer on both (0.0077 and 0.210).
+
+**Negative result.**
+- **What was tried:** a Platt map learned on the other four folds' predictions.
+- **What it did:** it fixes the pooled slope (HGB with AVI: 0.67 → 0.95) but worsens the Brier score of all four models tried (HGB on public features: 0.0268 → 0.0304).
+- **Why:** each fold is miscalibrated in its own way, so a map learned on other genes mis-corrects the gene at hand.
+- **What follows:** a calibration standard for variant scores has to be checked gene by gene, not only pooled.
+
+**Caveat.** Every probability here is relative to a label set that is 21% P/LP, not to a clinical prior.
+
+### Extension: PyTorch, a reward model from pairs, and RL ([`notebooks/ext_pytorch.ipynb`](notebooks/ext_pytorch.ipynb))
+This retells the same task as LLM post-training in miniature.
+- **The same setup as HW2:** the same 10 public features, folds, tuning rule and metric.
+- **New:** each step is written by hand in PyTorch and checked against a known answer.
+- **Scope:** nothing is pretrained and the data are tabular, so this says nothing about sequence models such as AlphaGenome.
+
+| LLM post-training | Here |
+|---|---|
+| Supervised fine-tuning (SFT) | An MLP (26 → 64 → 64 → 1) that imitates the ClinVar labels. Weight decay and the number of epochs are tuned on grouped inner folds |
+| A reward model from preferences between two answers to the same prompt | Bradley–Terry on pairs of one P/LP and one B/LB variant from the **same gene**, which plays the role of the prompt. A Platt map then gives the score a probability scale |
+| RL with a KL penalty to the SFT model | REINFORCE on a clinical-cost reward, with a KL penalty to the frozen SFT network. A missed P/LP costs 5 and a false flag costs 1, so the Bayes rule flags when P(P/LP) > 1/6 |
+
+| Method (seed 2026) | AUPRC, pooled | AUPRC on AVI's scale | Brier score | Cost per variant, flagging at 1/6 |
+|---|---|---|---|---|
+| AVI (PHRED; its Platt map for the last two columns) | 0.988 | 0.988 | 0.0137 | 0.044 |
+| HGB, public (HW2) | 0.966 | 0.973 | 0.0268 | 0.095 |
+| SFT MLP | 0.963 | 0.968 | 0.0270 | 0.100 |
+| Bradley–Terry, within gene → Platt map | 0.963 | 0.968 | 0.0256 | 0.087 |
+| RL without the KL penalty, greedy (flags, no probabilities) | 0.966 | 0.966 | | 0.097 |
+
+For scale: always passing costs 1.04 per variant, and always flagging 0.79.
+
+- **No gap closed.**
+  - The MLP ranks like HW2's models (pooled AUPRC 0.957–0.963 over three seeds) and is below AVI in all five folds.
+  - Its one clear deficit is HBB's upstream variants, which no training gene contains. It pushes them further down than HGB does: mean P(P/LP) 0.005 against 0.094.
+  - When to stop mattered more than the model. On one fold's inner splits, stopping at the chosen epoch rather than after 150 is worth 0.044 of AUPRC: five times the spread of HW2's three model families.
+- **Pairs: the same ranking, better probabilities.**
+  - Within a gene, the gene's base rate cancels from the comparison, as in a matched case–control study. So the pairs learn the same ranking as the labels (0.968 on AVI's scale for both).
+  - After a Platt map, their probabilities have the lowest Brier score of any public method: 0.0248–0.0257 over three seeds, against 0.0270–0.0301 for the MLP and 0.0268 for HGB.
+  - Their calibration slope is no better than the MLP's (0.85 against 0.86), and worse than HGB's (0.98).
+  - They also make the cheapest public decisions: 0.085–0.087 per variant, against 0.098–0.103 for the MLP and 0.095 for HGB.
+  - The same map on the MLP doesn't help, so the gain comes from the pairs. Pairs drawn across genes are worse on every measure.
+- **RL reaches its optimum, and no further.**
+  - REINFORCE's gradient estimate matches autograd's exact gradient.
+  - At every KL strength, the trained policy lands on the closed-form optimum π* ∝ π_SFT · exp(R/β), the identity DPO is built on.
+  - Used greedily, it beats its starting rule (the MLP thresholded at 1/6) by about the size of seed noise.
+  - Why no further: the reward is a known function of the label, so RL here amounts to cost-sensitive fine-tuning. Calibrating a better model and thresholding it does better.
+- **Ranking well is not deciding well.** In fold 4 (DNM1, MYORG, PLS3, PNPT1):
+  - AVI ranks best: AUPRC 0.965, against 0.917–0.924 for HGB, the MLP and within-gene pairs.
+  - Yet its decisions at 1/6 cost more than those of five of the seven public rules: 0.062, against 0.051–0.054 for the same three.
+  - The reason: its Platt map, fitted on other genes, puts 55 variants between 1/6 and ½, and only 11% of them are P/LP.
+  - This is HW2 §9's gene-by-gene calibration failure, now changing which method decides best.
+
+**Negative results and limits.**
+- Pairs did not improve the ranking.
+- A baseline barely reduced REINFORCE's noise (0.72 → 0.69 of the gradient's squared length).
+- RL here is a one-step bandit with a reward computed from the label, the setting where RL is least needed.
+- The 5 : 1 cost ratio is an assumption, and costs are relative to the 21% P/LP label set.
+- Three seeds per network give ranges, not distributions. Differences below about 0.005 are not read as findings.
+
 ## Other caveats
 - **Gene selection:** the loci favour clinically well-tested, shorter genes.
 - **One transcript per gene:** isoforms aren't modelled.
@@ -120,6 +206,8 @@ Pooled AUPRC ranks the predictions of five separately fitted fold models togethe
 - [x] Data pipeline and exploration
 - [x] HW1: unsupervised structure (PCA, k-means, Ward, HDBSCAN, UMAP). Does it follow function, or only genomic region?
 - [x] HW2: supervised (grouped nested CV, AUPRC). AVI alone vs public features.
+- [x] Calibration (HW2 §9): reliability diagrams, slope and Brier score; per fold and by variant class; recalibration across genes.
+- [x] Extension (PyTorch): SFT network, Bradley–Terry reward model on within-gene pairs, REINFORCE with a KL anchor.
 
 ## Reproduce
 ```bash
@@ -131,5 +219,6 @@ python scripts/01_select_loci.py      # -> config/loci.tsv
 bash scripts/02_extract_slices.sh     # per-locus slices -> data/interim/ (remote queries)
 python scripts/03_build_features.py   # -> data/features.parquet (validated)
 jupyter nbconvert --to notebook --execute --inplace notebooks/hw1_unsupervised.ipynb   # HW1, ~4 min
-jupyter nbconvert --to notebook --execute --inplace notebooks/hw2_supervised.ipynb     # HW2, 16–23 min on 14 cores
+jupyter nbconvert --to notebook --execute --inplace notebooks/hw2_supervised.ipynb     # HW2 incl. calibration, 16–23 min on 14 cores
+jupyter nbconvert --to notebook --execute --inplace notebooks/ext_pytorch.ipynb        # extension, ~5 min (CPU-only PyTorch)
 ```

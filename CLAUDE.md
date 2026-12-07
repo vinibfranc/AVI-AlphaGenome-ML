@@ -343,18 +343,108 @@ gap (−0.452) is a transfer failure across genes, −0.005 within HBB's fold.
 
 ---
 
-## 9. Part 3 (optional extension)
+## 9. Part 3 — calibration (done 4 Dec 2026)
 
 Course part 3 covers hyperparameter tuning, text data, unsupervised methods, and points
 at Keras. No homework set. If time allows before 13 December, the highest-value
 extension is **calibration** — are predicted probabilities meaningful? The paper's
 discussion explicitly calls for robust calibration standards for non-coding variants,
 so a calibration curve and Brier score connects the project directly to a stated open
-problem. Do not start a Keras model unless everything above is finished.
+problem. Do not start a Keras model unless everything above is finished. (Superseded
+4 Dec 2026: the deep-learning extension is PyTorch, section 10.)
+
+### As built (`notebooks/hw2_supervised.ipynb` §9, 4 Dec 2026)
+Appended to HW2 so it reuses the out-of-fold probabilities in memory; no new models. The
+notebook's "9 · Observations" has the detail.
+
+| Decision | Choice | Why |
+|---|---|---|
+| Predictions | §4's out-of-fold probabilities for the 12 runs, plus §5's class-weighted HGB | Each SNV's probability comes from the model that never saw its gene; weighting was expected to distort |
+| AVI as a probability | `AVI → Platt`: logistic regression of the label on PHRED, fitted on each outer training set, applied to its test fold | Monotone within a fold. Pooled AUPRC 0.986, not 0.988: each fold gets its own map, so the folds interleave (§5's pooling effect) |
+| Measures | Reliability diagram (10 uniform bins, Wilson 95% intervals; bins asserted equal to `calibration_curve`'s); mean P(P/LP); calibration slope (logistic regression of y on logit p, p clipped to [1e-9, 1 − 1e-9]); Brier; D² Brier | Van Calster et al. 2019. Slope and calibration in the large catch different errors: class weighting moves the mean, not the slope |
+| Per fold, per subset | Mean P and Brier by outer fold and by §6's subsets; no per-fold slope | Fold 1 (COL3A1) is nearly separable, so its slope is unstable |
+| Recalibration check | For each fold, a Platt map on logit p fitted on the other four folds' out-of-fold predictions | Asks whether a map carries over to unseen genes; no fold is recalibrated with its own labels |
+
+**Result.** Pooled, HGB on public features is calibrated (mean P 0.2085 against prevalence
+0.2085, slope 0.975, Brier 0.0268); LR is slightly over-confident (0.90) and RF timid
+(1.26; 700 rows at exactly 0 or 1, so 1.22–1.35 by clip). HGB + AVI is over-confident
+(slope 0.667). `AVI → Platt` has the lowest Brier of any method (0.0137, slope 1.008),
+below every model that adds public features to AVI (0.0141–0.0153). Class weighting: mean
+P 0.244, Brier 0.0347. Gene by gene every method errs the same way: fold 2 under-predicted
+(0.117–0.148 against 0.171), fold 4 over-predicted (0.128–0.146 against 0.113), `AVI →
+Platt` included, so the errors come from the genes. Subsets: HGB public over-predicts deep
+intron 1.6-fold (0.0113 against 0.0071; from the ascertainment band) and under-predicts
+upstream (0.063 against 0.282); every method under-predicts the 3′ UTR (0.061–0.080 against
+0.113). Negative result: recalibration learned on other genes fixes the pooled slope (RF
+1.26 → 1.01, HGB + AVI 0.67 → 0.95) but worsens the Brier score of all four models (HGB
+public 0.0268 → 0.0304), improving none in more than 3 of 5 folds. So a calibration
+standard has to be checked gene by gene, not only pooled. All probabilities are relative to
+a 21% P/LP label set.
 
 ---
 
-## 10. Repo conventions
+## 10. Extension — PyTorch post-training in miniature (done 7 Dec 2026)
+
+Chosen 4 Dec 2026 in place of Keras: the DeepMind posting asks for RL and post-training,
+and the project was scikit-learn only. The HW2 task retold as LLM post-training, on the
+same public features, folds, pick rule and metric, with every step checked against a
+known answer. Expected before running, and found: no gap to AVI closed; RL not needed
+with labels in hand.
+
+| LLM post-training | Here |
+|---|---|
+| Pretraining | None, said plainly: every network starts from random weights |
+| SFT | §1–§2: an MLP imitating the ClinVar labels |
+| Reward model from pairwise preferences on the same prompt | §3: Bradley–Terry on (P/LP, B/LB) pairs from the same gene |
+| RL with a KL penalty to the SFT model; RLVR | §4: REINFORCE on a clinical-cost reward computed from the label, with KL to the frozen SFT network |
+| DPO's closed form, π* ∝ π_ref · exp(R/β) | §4: the optimum RL is checked against |
+
+### As built (`notebooks/ext_pytorch.ipynb`, 5–7 Dec 2026)
+The notebook's §5 has the summary table and figure, the evidence table, the analogy table
+with what each step showed, and the plan's checks with where each is asserted. Rows: the
+10,356 labelled SNVs. Run time about 5 minutes on CPU.
+
+| Decision | Choice | Why |
+|---|---|---|
+| Environment | `pytorch-cpu` + `nomkl` in `avi` only; VS Code must use the `avi` kernel for this notebook; `sklearn-env` untouched | PyTorch's MKL build would swap the BLAS under numpy and scikit-learn |
+| Reuse of HW2 | Loading, folds, LR's encoder (`build_model("LR", PUBLIC)["prep"]`), `nested_cv` for LR and HGB, `on_avi_scale`, the Platt pattern: copied into the notebook, not imported. Asserted to reproduce HW2's folds, picks and pooled AUPRC (0.962, 0.966) | HW2's helpers live in notebook cells; a module would mean re-running HW2 for no change in results |
+| Inputs | public (10) as LR's 26 encoded columns, encoder fitted per training fold. AVI only as the reference | The project's question, with a different model class |
+| Network | 26 → 64 → 64 → 1, ReLU, dropout 0.1; AdamW lr 1e-3, batch 256, ≤ 150 epochs; `BCEWithLogitsLoss`, unweighted. Logits cast to float64 before the sigmoid | Small and standard for ~8,000 rows. float32's sigmoid rounds logits above ~17 to 1, tying the ranking |
+| Tuning (§2) | Weight decay {0, 0.1, 1, 10} × epochs 1–150, read off one run scored every epoch; pick = best mean inner AUPRC over the 3 grouped inner folds, ties to fewer epochs; refit on the outer training set for that many epochs (epochs carried over, not steps) | `GridSearchCV`'s rule. Grid widened past 1 on inner picks only; 0.01 replaced by 0 (it shrinks weights < 1% per run). HGB's built-in early stopping used an ungrouped split |
+| Reproducibility | `torch.manual_seed` before every initialisation; seeded `DataLoader` generator; `use_deterministic_algorithms(True)`; `set_num_threads(1)` in the main process and in every `joblib` worker; a worker's run asserted equal to the main process's | Bit for bit on this machine. Other hardware may move late decimals, and possibly epoch picks |
+| Seeds | 2026 for every reported number. SFT and BT refitted with 2027–2028 at 2026's picks; RL seeds change only the sampling, from 2026's SFT networks. Ranges reported, not distributions | Differences below the seed range (~0.005 pooled AUPRC; similar in cost per variant) are not read |
+| Pairs (§3) | Each training P/LP paired with 4 B/LB drawn with replacement from its own gene, redrawn every epoch; loss = `BCEWithLogitsLoss` on r_P − r_B; same network, grid and epoch rule as §2; Platt map fitted on the outer training rows. Across-gene pairs run once (seed 2026) as a check | Matched case–control: the gene's base rate cancels, as the shared prompt does in RLHF. Shift invariance and the zero bias gradient are asserted |
+| RL task (§4) | Contextual bandit. Policy Bernoulli(σ(f(x))), a `deepcopy` of the fold's seed-2026 SFT network in eval mode. Reward: flag B/LB −1, pass P/LP −5, else 0, so the Bayes threshold is 1/6 | The 5 : 1 ratio is an assumption, stated not estimated |
+| RL training | REINFORCE, 512 rows per step with replacement, leave-one-out baseline, exact Bernoulli KL to the frozen SFT network; AdamW lr 1e-3, weight decay 0. β ∈ {3, 1, 0.3, 0.1, 0}, all reported, none chosen. Steps 0–600 chosen per β on grouped inner folds, each inner split with its own SFT network (asserted equal to §2's inner run at its pick) | The plan's lr 1e-4 was still improving after 3,000 steps; the step grid was widened from 300 on inner picks |
+| RL evaluation | Expected cost per variant, as trained and greedy (flag when π > ½), against the closed form logit π* = logit q + (6q − 1)/β (checked by brute force) and against SFT, HGB, BT and AVI thresholded at 1/6. The best single cut in hindsight is a bound, not a method | Greedy evaluation, the seed check of threshold rules and the extra rules were added after the prototype; §4 lists them |
+| Conclusions (§5) | One table: ranking (pooled AUPRC, AVI's scale, folds above AVI), probabilities (mean P, slope, Brier), decisions at 1/6 (cost, folds cheaper than AVI); seed ranges; a three-panel figure; a fold-4 check. A network's ranking score is its logit or r, not its Platt probability | Nothing retrained. A Platt map is monotone within a fold, and the raw score avoids ties where σ saturates |
+
+**Result.** No gap closed: the MLP's pooled AUPRC is 0.963 (0.957–0.963 over seeds), against
+LR 0.962, HGB 0.966 and AVI 0.988; it is below AVI in 5 of 5 folds and scores 0.968 on AVI's
+scale. Its one real deficit is fold 2 (−0.030 against HGB, all seeds): HBB's 20 upstream
+P/LP, absent from training, get mean P 0.005 against HGB's 0.094. It is over-confident
+(slope 0.856). On outer fold 0's inner splits, stopping early is worth 0.044 of AUPRC
+(epoch 27 against 150), five times HW2's family spread. Within-gene BT ranks the same
+(0.968 on AVI's scale; mean within-gene AUPRC 0.937 against 0.939). After a Platt map it has the lowest public Brier
+(0.0248–0.0257 against the MLP's 0.0270–0.0301; slope 0.853, no better than the MLP's) and
+the cheapest public decisions (0.085–0.087 per variant, against 0.098–0.103 for SFT > 1/6
+and 0.095 for HGB). The same map on the MLP gives 0.0278–0.0300, so the gain is the pairs';
+across-gene pairs are worse on every measure. RL: REINFORCE is unbiased (cosine 0.9998–0.9999
+with autograd's gradient); the baseline barely cuts noise (0.72 → 0.69); RL lands on the
+closed form at every β; greedy at β = 0 it costs 0.094–0.098, beating SFT > 1/6 by about
+seed noise. AVI → Platt costs 0.044, half the best public rule. Fold 4 (DNM1, MYORG, PLS3,
+PNPT1): AVI ranks best (0.965 against 0.917–0.924 for HGB, SFT, BT) but decides worse than
+five of the seven public rules (0.062 against 0.051–0.054 for the same three): its map puts 55 SNVs between 1/6
+and ½ at mean P 0.30, 11% P/LP (39 in DNM1; 24 synonymous B/LB). With a cut chosen in
+hindsight AVI would be cheapest (0.038).
+
+**Wording rule.** "Best-calibrated" for within-gene BT rests on the Brier score, which
+mixes ranking and calibration; by slope, HGB (0.975) is better calibrated. Say "lowest
+Brier score".
+
+---
+
+## 11. Repo conventions
 
 ```
 data/            # gitignored; PROVENANCE.md tracked
@@ -371,13 +461,15 @@ scripts/                # numbered in run order
 notebooks/
   00_explore_sources.ipynb  # EDA of raw slices; ends in the feature-decisions table
   hw1_unsupervised.ipynb
-  hw2_supervised.ipynb
+  hw2_supervised.ipynb      # §9 is the calibration extension
+  ext_pytorch.ipynb         # PyTorch extension: SFT MLP, Bradley–Terry, REINFORCE (avi env)
 README.md
 environment.yml
 ```
 
 - Python 3.11+. Core deps: pandas, numpy, scikit-learn, pysam, pyBigWig, pyfaidx,
-  matplotlib, seaborn. `umap-learn` and `hdbscan` optional.
+  matplotlib, seaborn. `umap-learn` and `hdbscan` optional. `pytorch-cpu` (with `nomkl`)
+  for `ext_pytorch.ipynb` only.
 - Set and record a random seed everywhere.
 - One intermediate artefact: `data/features.parquet`. Notebooks should load that, not
   re-run extraction.
@@ -386,7 +478,7 @@ environment.yml
 
 ---
 
-## 11. Things already decided — do not relitigate without reason
+## 12. Things already decided — do not relitigate without reason
 
 - Permissive tier only; AVI feature attributions are off limits (section 3).
 - 16 loci, not genome-wide: 4 paper loci + 12 rule-selected, seeded-random genes
@@ -408,3 +500,10 @@ environment.yml
   3 by gene; headline = pooled out-of-fold AUPRC, with paired per-fold differences and the
   AVI-scale check beside it; public feature set of 10 (`trinuc_context` dropped); no class
   weighting; HGB is the family explained in §5's curves and checks and in §6–§7.
+- Calibration as built (section 9, 4 Dec 2026): appended to HW2, no new models; AVI made a
+  probability by a per-fold Platt map; recalibration across genes reported, not adopted.
+- PyTorch extension as built (section 10, 7 Dec 2026): PyTorch, not Keras; public
+  features only, AVI as the reference; HW2's folds and pick rule, with epochs read off the
+  inner curves; within-gene pairs (across genes once, as a check); RL's β reported, never
+  tuned, and its steps chosen on inner folds; no class weighting; seed 2026, with 2027–2028
+  as a seed check.
