@@ -14,7 +14,7 @@ dependencies:
   # ML (course library). sklearn >= 1.3 includes sklearn.cluster.HDBSCAN
   - scikit-learn>=1.3
   - umap-learn       # optional: secondary non-linear visualisation (HW1)
-  - pytorch-cpu      # extension notebook (ext_pytorch.ipynb); CPU-only build
+  - pytorch-cpu      # extension notebook (hw3_ext_pytorch.ipynb); CPU-only build
   - nomkl            # keeps OpenBLAS: PyTorch's MKL build would swap the BLAS under numpy and scikit-learn
   # plotting
   - matplotlib

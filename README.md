@@ -140,7 +140,7 @@ AUPRC depends only on the ranking, and any monotone rescaling of a score leaves 
 
 **Caveat.** Every probability here is relative to a label set that is 21% P/LP rather than to a clinical prior.
 
-### Extension: PyTorch, a reward model from pairs, and RL ([`notebooks/ext_pytorch.ipynb`](notebooks/ext_pytorch.ipynb))
+### Extension: PyTorch, a reward model from pairs, and RL ([`notebooks/hw3_ext_pytorch.ipynb`](notebooks/hw3_ext_pytorch.ipynb))
 This notebook retells the same task as a small-scale version of LLM post-training.
 - **The same setup as HW2:** the same 10 public features, folds, tuning rule and metric.
 - **New:** each step is written by hand in PyTorch and checked against a known answer.
@@ -211,5 +211,5 @@ bash scripts/02_extract_slices.sh     # per-locus slices -> data/interim/ (remot
 python scripts/03_build_features.py   # -> data/features.parquet (validated)
 jupyter nbconvert --to notebook --execute --inplace notebooks/hw1_unsupervised.ipynb   # HW1, ~4 min
 jupyter nbconvert --to notebook --execute --inplace notebooks/hw2_supervised.ipynb     # HW2 incl. calibration, 16–23 min on 14 cores
-jupyter nbconvert --to notebook --execute --inplace notebooks/ext_pytorch.ipynb        # extension, ~5 min (CPU-only PyTorch)
+jupyter nbconvert --to notebook --execute --inplace notebooks/hw3_ext_pytorch.ipynb    # extension, ~5 min (CPU-only PyTorch)
 ```
